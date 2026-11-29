@@ -32,8 +32,8 @@ const int PIN_LED      = 13; // Occupancy LED
 const int LED_MAX = 160;
 
 // Touch timing constants (non-blocking millis)
-const unsigned long DEBOUNCE_MS    = 20;
-const unsigned long TAP_MIN_MS     = 40;
+const unsigned long DEBOUNCE_MS    = 15;
+const unsigned long TAP_MIN_MS     = 20;
 const unsigned long TAP_MAX_MS     = 800;
 const unsigned long LOCK_WINDOW_MS = 1200;
 const unsigned long RESET_HOLD_MS  = 1500;
@@ -355,6 +355,20 @@ void processCommand(char* cmd) {
     Serial.print(n);
     Serial.print(",PARITY=");
     Serial.println((n % 2 == 0) ? "EVEN" : "ODD");
+  }
+  else if (strncmp(cmd, "TOUCH_NUM:", 10) == 0) {
+    int n = atoi(cmd + 10);
+    if (n > 0) {
+      currentTaps = 0;
+      activeNumber = n;
+      activeSource = SRC_TOUCH;
+      cameraDurationMs = 0;
+      patternStartTime = millis();
+      Serial.print("TOUCH:LOCK=");
+      Serial.print(activeNumber);
+      Serial.print(",PARITY=");
+      Serial.println((activeNumber % 2 == 0) ? "EVEN" : "ODD");
+    }
   }
   else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED_OFF") == 0) {
     activeNumber = 0;
