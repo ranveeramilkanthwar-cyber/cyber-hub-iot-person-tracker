@@ -61,22 +61,22 @@ run
 
 ## ✋ Touch Sensor & Camera Odd/Even Pattern Reference
 
-Both **TTP223 Touch Sensor (D2)** taps and **Offline Camera Finger Gestures (1–5)** share LED 1 (Pin 5) & LED 2 (Pin 6) **one at a time** (any touch tap immediately overrides camera mode; hold touch `>= 1.5s` for `RESET - ALL LEDS OFF`).
+Both **TTP223 Touch Sensor (D2)** taps and **Offline Camera Finger Gestures (1–5)** share LED 1 (Pin 5) & LED 2 (Pin 6) **one at a time** (maximum **6 seconds** runtime per pattern; any touch tap immediately overrides camera mode; hold touch `>= 1.5s` for `RESET - ALL LEDS OFF`).
 
 - **Global Odd Rule (`N % 2 != 0`):** **ONLY LED 1 (Pin 5)** lights up or blinks; **LED 2 (Pin 6) stays `0` (OFF)**.
 - **Global Even Rule (`N % 2 == 0`):** **BOTH LED 1 (Pin 5) and LED 2 (Pin 6)** light up and blink together.
 
-| Number (`N`) | Parity & Active LEDs | Touch Pattern (`uno_touch_pattern_controller.ino` / Loop) | Camera Finger Mode (`app.py`) |
+| Number (`N`) | Parity & Active LEDs | Touch Pattern (`uno_touch_pattern_controller.ino`, max `6s`) | Camera Finger Mode (`app.py`, max `6s`) |
 |---|---|---|---|
-| **1** | **ODD** — Pin 5 only | Steady Solid ON (`LED_MAX`) | Slow Fade In & Off (~3.4s) |
-| **2** | **EVEN** — Pin 5 + Pin 6 | Steady Solid ON (`LED_MAX`) | Continuous Blink (`6s`) |
-| **3** | **ODD** — Pin 5 only | Slow Rhythmic Blink (`600ms` ON / `600ms` OFF) | Solid ON (`1s`) then OFF |
-| **4** | **EVEN** — Pin 5 + Pin 6 | Double Heartbeat Flash (`2x150ms` + `800ms` pause) | Formatted Blinks (`10s`) |
-| **5** | **ODD** — Pin 5 only | Fast Strobe Pulse (`120ms` ON / `120ms` OFF) | Palm Solid ON (`5s`) then OFF |
-| **6** | **EVEN** — Pin 5 + Pin 6 | Smooth Breathing Fade (`0 -> LED_MAX -> 0`, `1.5s`) | — |
-| **7** | **ODD** — Pin 5 only | Triple Burst (3 blinks + `900ms` OFF pause) | — |
-| **8** | **EVEN** — Pin 5 + Pin 6 | Long-Short Morse Wave (`700ms`/`200ms`/`200ms`/`700ms`) | — |
-| **N ≥ 9** | Odd: Pin 5 / Even: Pin 5+6 | Blink `N` exact times (`200ms` ON/OFF) + `1200ms` pause | — |
+| **1** | **ODD** — Pin 5 only | Steady Solid ON (`LED_MAX`, auto-off `6s`) | Slow Fade In & Off (~3.4s) |
+| **2** | **EVEN** — Pin 5 + Pin 6 | Steady Solid ON (`LED_MAX`, auto-off `6s`) | Continuous Blink (`6s`) |
+| **3** | **ODD** — Pin 5 only | Slow Rhythmic Blink (`600ms` ON / `600ms` OFF, `6s`) | Solid ON (`1s`) then OFF |
+| **4** | **EVEN** — Pin 5 + Pin 6 | Double Heartbeat Flash (`2x150ms` + `800ms` pause, `6s`) | Formatted Blinks (`6s`) |
+| **5** | **ODD** — Pin 5 only | Fast Strobe Pulse (`120ms` ON / `120ms` OFF, `6s`) | Palm Solid ON (`5s`) then OFF |
+| **6** | **EVEN** — Pin 5 + Pin 6 | Smooth Breathing Fade (`0 -> LED_MAX -> 0`, `1.5s`, `6s`) | — |
+| **7** | **ODD** — Pin 5 only | Triple Burst (3 blinks + `900ms` OFF pause, `6s`) | — |
+| **8** | **EVEN** — Pin 5 + Pin 6 | Long-Short Morse Wave (`700ms`/`200ms`/`200ms`/`700ms`, `6s`) | — |
+| **N ≥ 9** | Odd: Pin 5 / Even: Pin 5+6 | Blink `N` exact times (`200ms` ON/OFF) + `1200ms` pause (`6s` cap) | — |
 
 > **Wokwi Simulation & Standalone Sketch:** Open [uno_touch_pattern_controller.ino](file:///m:/ppl%20tracker%20IOT/uno_touch_pattern_controller.ino) with [diagram.json](file:///m:/ppl%20tracker%20IOT/diagram.json) (compiled also in `arduino/uno_touch_pattern_controller/`).
 
