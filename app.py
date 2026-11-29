@@ -94,15 +94,18 @@ print(f"[Engine] Selected Inference Device: {DEVICE_LABEL}")
 # 3. EMBEDDED PRODUCTION ARDUINO UNO FIRMWARE
 # ---------------------------------------------------------------------------
 ARDUINO_SKETCH = """/*
-  MASTER ARDUINO UNO R3 PRODUCTION FIRMWARE
-  AI People & Object Tracker, Safety & Smart Room IoT Hub
+  =============================================================================
+  MASTER ARDUINO UNO R3 HIGH-PERFORMANCE PRODUCTION FIRMWARE
+  AI People & Object Tracker, Room Occupancy & Smart IoT Hub
+  -----------------------------------------------------------------------------
   Hardware Pinout:
-    - Digital Pin D9 : TowerPro SG90 Servo PWM (Signal, 544-2400us)
-    - Digital Pin D13: Built-in Room Occupancy LED
-    - Digital Pin D7 : 5V Digital Output / Buzzer
-    - Digital Pin D6 : Fire Alert (Safe 3.0V PWM for direct 3V LED connection!)
-    - Digital Pin D8 : 5V Relay Module (Room Lights/Fan Load Switch)
-    - USB Serial     : COM4 @ 9600 baud
+    - Pin D9 : SG90 Micro Servo PWM (Signal, 544-2400us, constrained 10°-170°)
+    - Pin D13: Built-in Room Occupancy LED
+    - Pin D8 : 5V Load Relay Module (Active LOW: LOW = ON, HIGH = OFF)
+    - Pin D7 : 5V Digital Output / Buzzer
+    - Pin D6 : 3.0V Safe PWM Output (direct 3V LED / transducer)
+    - Serial : COM4 @ 9600 baud (Zero-allocation non-blocking parser)
+  =============================================================================
 */
 
 #include <Servo.h>
@@ -111,86 +114,134 @@ Servo panServo;
 
 const int PIN_SERVO    = 9;
 const int PIN_LED      = 13; // Occupancy LED
-const int PIN_FIRE_LED = 7;  // 5V Output
-const int PIN_FIRE_3V  = 6;  // Safe 3.0V PWM
-const int PIN_RELAY    = 8;  // 5V Load Relay
+const int PIN_RELAY    = 8;  // 5V Load Relay (Active LOW)
+const int PIN_ALARM    = 7;  // 5V Buzzer / Digital Output
+const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Alert
 
-bool AUTO_CAMERA_MODE = true;
-int  MANUAL_DEGREE    = 90;
-int  currentAngle     = 90;
-bool lightState       = false;
-bool alarmState       = false;
+// State Variables
+bool autoMode     = true;
+int  currentAngle = 90;
+int  targetAngle  = 90;
+bool lightState   = false;
+bool alarmState   = false;
 
-void setup() {
-  Serial.begin(9600);
-  Serial.setTimeout(5);
+// Zero-allocation serial buffer
+char rxBuffer[36];
+byte rxIndex = 0;
 
-  pinMode(PIN_LED, OUTPUT);
-  pinMode(PIN_FIRE_LED, OUTPUT);
-  pinMode(PIN_FIRE_3V, OUTPUT);
-  pinMode(PIN_RELAY, OUTPUT);
+void processCommand(char* cmd) {
+  while (*cmd == ' ' || *cmd == '\t') cmd++;
 
-  digitalWrite(PIN_LED, LOW);
-  digitalWrite(PIN_FIRE_LED, LOW);
-  analogWrite(PIN_FIRE_3V, 0);
-  digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
-
-  panServo.attach(PIN_SERVO, 544, 2400);
-  panServo.write(90);
-  currentAngle = 90;
-
-  Serial.println(F("SYSTEM_READY:ARDUINO_UNO_HUB"));
-}
-
-void loop() {
-  if (Serial.available() > 0) {
-    String cmd = Serial.readStringUntil('\\n');
-    cmd.trim();
-    if (cmd.length() > 0) {
-      handleCommand(cmd);
-    }
-  }
-}
-
-void handleCommand(String cmd) {
-  if (cmd.startsWith("PAN:")) {
-    int angle = cmd.substring(4).toInt();
+  if (strncmp(cmd, "PAN:", 4) == 0) {
+    int angle = atoi(cmd + 4);
     angle = constrain(angle, 10, 170);
+    targetAngle = angle;
     currentAngle = angle;
     panServo.write(angle);
     Serial.print(F("ACK:PAN="));
     Serial.println(angle);
   }
-  else if (cmd == "MODE:AUTO") {
-    AUTO_CAMERA_MODE = true;
+  else if (strcmp(cmd, "MODE:AUTO") == 0) {
+    autoMode = true;
     Serial.println(F("ACK:MODE=AUTO"));
   }
-  else if (cmd == "MODE:MANUAL") {
-    AUTO_CAMERA_MODE = false;
+  else if (strcmp(cmd, "MODE:MANUAL") == 0) {
+    autoMode = false;
     Serial.println(F("ACK:MODE=MANUAL"));
   }
-  else if (cmd == "LIGHT_ON") {
+  else if (strcmp(cmd, "LIGHT_ON") == 0) {
     lightState = true;
     digitalWrite(PIN_LED, HIGH);
     digitalWrite(PIN_RELAY, LOW); // Active LOW relay closed
     Serial.println(F("ACK:LIGHT=ON"));
   }
-  else if (cmd == "LIGHT_OFF") {
+  else if (strcmp(cmd, "LIGHT_OFF") == 0) {
     lightState = false;
     digitalWrite(PIN_LED, LOW);
-    digitalWrite(PIN_RELAY, HIGH); // De-energized
+    digitalWrite(PIN_RELAY, HIGH); // Active LOW relay open
     Serial.println(F("ACK:LIGHT=OFF"));
   }
-  else if (cmd == "PING") {
+  else if (strcmp(cmd, "ALARM_ON") == 0 || strcmp(cmd, "BUZZER_ON") == 0) {
+    alarmState = true;
+    digitalWrite(PIN_ALARM, HIGH);
+    analogWrite(PIN_FIRE_3V, 150);
+    Serial.println(F("ACK:ALARM=ON"));
+  }
+  else if (strcmp(cmd, "ALARM_OFF") == 0 || strcmp(cmd, "BUZZER_OFF") == 0) {
+    alarmState = false;
+    digitalWrite(PIN_ALARM, LOW);
+    analogWrite(PIN_FIRE_3V, 0);
+    Serial.println(F("ACK:ALARM=OFF"));
+  }
+  else if (strcmp(cmd, "CENTER") == 0) {
+    targetAngle = 90;
+    currentAngle = 90;
+    panServo.write(90);
+    Serial.println(F("ACK:CENTER=90"));
+  }
+  else if (strcmp(cmd, "PING") == 0) {
     Serial.println(F("PONG"));
   }
-  else if (cmd == "STATUS") {
+  else if (strcmp(cmd, "STATUS") == 0) {
     Serial.print(F("STATUS:MODE="));
-    Serial.print(AUTO_CAMERA_MODE ? "AUTO" : "MANUAL");
+    Serial.print(autoMode ? F("AUTO") : F("MANUAL"));
     Serial.print(F(",ANGLE="));
     Serial.print(currentAngle);
     Serial.print(F(",LIGHT="));
-    Serial.println(lightState ? "1" : "0");
+    Serial.print(lightState ? 1 : 0);
+    Serial.print(F(",ALARM="));
+    Serial.println(alarmState ? 1 : 0);
+  }
+  else if (strcmp(cmd, "RESET") == 0) {
+    lightState = false;
+    alarmState = false;
+    digitalWrite(PIN_LED, LOW);
+    digitalWrite(PIN_RELAY, HIGH);
+    digitalWrite(PIN_ALARM, LOW);
+    analogWrite(PIN_FIRE_3V, 0);
+    targetAngle = 90;
+    currentAngle = 90;
+    panServo.write(90);
+    Serial.println(F("ACK:RESET=OK"));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_RELAY, OUTPUT);
+  pinMode(PIN_ALARM, OUTPUT);
+  pinMode(PIN_FIRE_3V, OUTPUT);
+
+  digitalWrite(PIN_LED, LOW);
+  digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
+  digitalWrite(PIN_ALARM, LOW);
+  analogWrite(PIN_FIRE_3V, 0);
+
+  panServo.write(90);
+  panServo.attach(PIN_SERVO, 544, 2400);
+  currentAngle = 90;
+  targetAngle = 90;
+
+  Serial.println(F("SYSTEM_READY:ARDUINO_UNO_HUB"));
+}
+
+void loop() {
+  // Non-blocking serial packet parser (100% zero heap allocation)
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (rxIndex > 0) {
+        rxBuffer[rxIndex] = '\0';
+        processCommand(rxBuffer);
+        rxIndex = 0;
+      }
+    } else {
+      if (rxIndex < sizeof(rxBuffer) - 1) {
+        rxBuffer[rxIndex++] = c;
+      }
+    }
   }
 }
 """
