@@ -29,12 +29,81 @@ int  currentAngle  = 90;
 int  targetAngle   = 90;
 bool lightState    = false;
 bool alarmState    = false;
-bool led6State     = false;
+
+// Pin 6 Hand-Gesture LED State Machine (non-blocking millis engine)
+enum Led6Mode {
+  L6_OFF     = 0,
+  L6_SOLID   = 1, // Solid ON (Palm=5s, 3-finger=1s)
+  L6_BLINK6  = 2, // Continuous blink for 6s (2-finger)
+  L6_FADE    = 3, // Slowly brighten then slowly off (1-finger)
+  L6_BLINK10 = 4  // Double-pulse blink format for 10s (4-finger)
+};
+Led6Mode      led6Mode      = L6_OFF;
 unsigned long led6StartTime = 0;
+unsigned long led6Duration  = 0;
+int           lastLed6Pwm   = -1;
 
 // Zero-allocation serial buffer
 char rxBuffer[36];
 byte rxIndex = 0;
+
+void setLed6Pwm(int pwm) {
+  pwm = constrain(pwm, 0, 255);
+  if (pwm != lastLed6Pwm) {
+    lastLed6Pwm = pwm;
+    analogWrite(PIN_FIRE_3V, pwm);
+  }
+}
+
+void startLed6Mode(Led6Mode mode, unsigned long durationMs, const __FlashStringHelper* ackMsg) {
+  led6Mode = mode;
+  led6StartTime = millis();
+  led6Duration = durationMs;
+  lastLed6Pwm = -1;
+  Serial.println(ackMsg);
+}
+
+void updateLed6() {
+  if (led6Mode == L6_OFF) {
+    if (!alarmState) setLed6Pwm(0);
+    return;
+  }
+
+  unsigned long elapsed = millis() - led6StartTime;
+  if (elapsed >= led6Duration) {
+    led6Mode = L6_OFF;
+    if (!alarmState) setLed6Pwm(0);
+    Serial.println(F("ACK:LED6=DONE"));
+    return;
+  }
+
+  if (led6Mode == L6_SOLID) {
+    setLed6Pwm(180);
+  }
+  else if (led6Mode == L6_BLINK6) {
+    // 2 fingers: continuous steady blink for 6s (200ms ON / 200ms OFF)
+    setLed6Pwm((elapsed % 400UL) < 200UL ? 185 : 0);
+  }
+  else if (led6Mode == L6_FADE) {
+    // 1 finger: slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms)
+    int pwm = 0;
+    if (elapsed < 1500UL) {
+      pwm = (int)((elapsed * 200UL) / 1500UL);
+    } else if (elapsed < 1800UL) {
+      pwm = 200;
+    } else {
+      unsigned long fadeOut = elapsed - 1800UL;
+      pwm = (fadeOut < 1500UL) ? (int)(200UL - (fadeOut * 200UL) / 1500UL) : 0;
+    }
+    setLed6Pwm(pwm);
+  }
+  else if (led6Mode == L6_BLINK10) {
+    // 4 fingers: formatted double-pulse blinks (blink-blink ... pause) for 10s
+    unsigned long slot = elapsed % 1000UL;
+    bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
+    setLed6Pwm(on ? 185 : 0);
+  }
+}
 
 void processCommand(char* cmd) {
   while (*cmd == ' ' || *cmd == '\t') cmd++;
@@ -68,27 +137,36 @@ void processCommand(char* cmd) {
     digitalWrite(PIN_RELAY, HIGH); // Active LOW relay open
     Serial.println(F("ACK:LIGHT=OFF"));
   }
-  else if (strcmp(cmd, "LED6_ON") == 0) {
-    led6State = true;
-    led6StartTime = millis();
-    analogWrite(PIN_FIRE_3V, 165);
-    Serial.println(F("ACK:LED6=ON"));
+  else if (strcmp(cmd, "LED6:FADE") == 0) {
+    startLed6Mode(L6_FADE, 3400UL, F("ACK:LED6=FADE"));
   }
-  else if (strcmp(cmd, "LED6_OFF") == 0) {
-    led6State = false;
-    analogWrite(PIN_FIRE_3V, 0);
+  else if (strcmp(cmd, "LED6:BLINK6") == 0) {
+    startLed6Mode(L6_BLINK6, 6000UL, F("ACK:LED6=BLINK6"));
+  }
+  else if (strcmp(cmd, "LED6:ON1") == 0) {
+    startLed6Mode(L6_SOLID, 1000UL, F("ACK:LED6=ON1"));
+  }
+  else if (strcmp(cmd, "LED6:BLINK10") == 0) {
+    startLed6Mode(L6_BLINK10, 10000UL, F("ACK:LED6=BLINK10"));
+  }
+  else if (strcmp(cmd, "LED6:ON5") == 0 || strcmp(cmd, "LED6_ON") == 0) {
+    startLed6Mode(L6_SOLID, 5000UL, F("ACK:LED6=ON5"));
+  }
+  else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED6:OFF") == 0) {
+    led6Mode = L6_OFF;
+    if (!alarmState) setLed6Pwm(0);
     Serial.println(F("ACK:LED6=OFF"));
   }
   else if (strcmp(cmd, "ALARM_ON") == 0 || strcmp(cmd, "BUZZER_ON") == 0) {
     alarmState = true;
     digitalWrite(PIN_ALARM, HIGH);
-    analogWrite(PIN_FIRE_3V, 165);
+    setLed6Pwm(180);
     Serial.println(F("ACK:ALARM=ON"));
   }
   else if (strcmp(cmd, "ALARM_OFF") == 0 || strcmp(cmd, "BUZZER_OFF") == 0) {
     alarmState = false;
     digitalWrite(PIN_ALARM, LOW);
-    if (!led6State) analogWrite(PIN_FIRE_3V, 0);
+    if (led6Mode == L6_OFF) setLed6Pwm(0);
     Serial.println(F("ACK:ALARM=OFF"));
   }
   else if (strcmp(cmd, "CENTER") == 0) {
@@ -109,17 +187,17 @@ void processCommand(char* cmd) {
     Serial.print(lightState ? 1 : 0);
     Serial.print(F(",ALARM="));
     Serial.print(alarmState ? 1 : 0);
-    Serial.print(F(",LED6="));
-    Serial.println(led6State ? 1 : 0);
+    Serial.print(F(",LED6_MODE="));
+    Serial.println((int)led6Mode);
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
     alarmState = false;
-    led6State = false;
+    led6Mode = L6_OFF;
     digitalWrite(PIN_LED, LOW);
     digitalWrite(PIN_RELAY, HIGH);
     digitalWrite(PIN_ALARM, LOW);
-    analogWrite(PIN_FIRE_3V, 0);
+    setLed6Pwm(0);
     targetAngle = 90;
     currentAngle = 90;
     panServo.write(90);
@@ -138,7 +216,7 @@ void setup() {
   digitalWrite(PIN_LED, LOW);
   digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
   digitalWrite(PIN_ALARM, LOW);
-  analogWrite(PIN_FIRE_3V, 0);
+  setLed6Pwm(0);
 
   panServo.write(90);
   panServo.attach(PIN_SERVO, 544, 2400);
@@ -165,12 +243,6 @@ void loop() {
     }
   }
 
-  // Hardware safety failsafe: guarantee Pin 6 Gesture LED auto-offs if serial drops
-  if (led6State && (millis() - led6StartTime >= 5500UL)) {
-    led6State = false;
-    if (!alarmState) {
-      analogWrite(PIN_FIRE_3V, 0);
-    }
-    Serial.println(F("ACK:LED6=OFF"));
-  }
+  // Non-blocking Pin 6 Gesture LED animation runner
+  updateLed6();
 }
