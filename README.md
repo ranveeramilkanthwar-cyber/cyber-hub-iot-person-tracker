@@ -47,11 +47,38 @@ run
 
 | Component | Arduino Pin | Notes |
 |---|---|---|
+| **TTP223 Touch Sensor (`SIG`)** | **Pin D2** | `VCC -> 5V`, `GND -> GND`, `SIG -> Pin D2` (`INPUT`) |
+| **LED 1 (Primary LED `+`)** | **Pin D5 (PWM)** | Safe `LED_MAX = 160` (~3.2V PWM without resistor; `255` with 220Ω resistor); `- -> GND` |
+| **LED 2 (Secondary LED `+`)** | **Pin D6 (PWM)** | Active ONLY on **Even** counts (`2, 4, 6...`); `- -> GND` |
 | **SG90 Micro Servo (Pan)** | **Pin D9** | PWM Signal to servo orange wire ($5\text{V}$, GND) |
-| **Room Relay / Auxiliary** | **Pin D8** | Active HIGH digital output |
+| **Room Relay / Auxiliary** | **Pin D8** | Active LOW digital output |
+| **5V Buzzer / Alarm** | **Pin D7** | Digital output |
 | **Presence LED Indicator** | **Pin D13** | Built-in Arduino LED / External indicator |
 | **USB HD Webcam** | USB Port | Mounted physically on the SG90 servo horn |
 | **Serial Communication** | USB Serial | Default: `COM4` @ `9600` baud (Auto-reconnects) |
+
+---
+
+## ✋ Touch Sensor & Camera Odd/Even Pattern Reference
+
+Both **TTP223 Touch Sensor (D2)** taps and **Offline Camera Finger Gestures (1–5)** share LED 1 (Pin 5) & LED 2 (Pin 6) **one at a time** (any touch tap immediately overrides camera mode; hold touch `>= 1.5s` for `RESET - ALL LEDS OFF`).
+
+- **Global Odd Rule (`N % 2 != 0`):** **ONLY LED 1 (Pin 5)** lights up or blinks; **LED 2 (Pin 6) stays `0` (OFF)**.
+- **Global Even Rule (`N % 2 == 0`):** **BOTH LED 1 (Pin 5) and LED 2 (Pin 6)** light up and blink together.
+
+| Number (`N`) | Parity & Active LEDs | Touch Pattern (`uno_touch_pattern_controller.ino` / Loop) | Camera Finger Mode (`app.py`) |
+|---|---|---|---|
+| **1** | **ODD** — Pin 5 only | Steady Solid ON (`LED_MAX`) | Slow Fade In & Off (~3.4s) |
+| **2** | **EVEN** — Pin 5 + Pin 6 | Steady Solid ON (`LED_MAX`) | Continuous Blink (`6s`) |
+| **3** | **ODD** — Pin 5 only | Slow Rhythmic Blink (`600ms` ON / `600ms` OFF) | Solid ON (`1s`) then OFF |
+| **4** | **EVEN** — Pin 5 + Pin 6 | Double Heartbeat Flash (`2x150ms` + `800ms` pause) | Formatted Blinks (`10s`) |
+| **5** | **ODD** — Pin 5 only | Fast Strobe Pulse (`120ms` ON / `120ms` OFF) | Palm Solid ON (`5s`) then OFF |
+| **6** | **EVEN** — Pin 5 + Pin 6 | Smooth Breathing Fade (`0 -> LED_MAX -> 0`, `1.5s`) | — |
+| **7** | **ODD** — Pin 5 only | Triple Burst (3 blinks + `900ms` OFF pause) | — |
+| **8** | **EVEN** — Pin 5 + Pin 6 | Long-Short Morse Wave (`700ms`/`200ms`/`200ms`/`700ms`) | — |
+| **N ≥ 9** | Odd: Pin 5 / Even: Pin 5+6 | Blink `N` exact times (`200ms` ON/OFF) + `1200ms` pause | — |
+
+> **Wokwi Simulation & Standalone Sketch:** Open [uno_touch_pattern_controller.ino](file:///m:/ppl%20tracker%20IOT/uno_touch_pattern_controller.ino) with [diagram.json](file:///m:/ppl%20tracker%20IOT/diagram.json) (compiled also in `arduino/uno_touch_pattern_controller/`).
 
 ---
 
