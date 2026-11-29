@@ -108,9 +108,9 @@
     <h1>CYBER-HUB <span>//</span> HUD</h1>
     <p>Real-Time Person Tracking, Dwell Monitor, and Autonomous Servo Rotation.</p>
     
-    <a class="btn" href="http://127.0.0.1:5000" id="launchBtn">&#127916; OPEN LOCALHOST DASHBOARD</a>
+    <a class="btn" href="http://127.0.0.1:5001" id="launchBtn">&#127916; OPEN LOCALHOST DASHBOARD</a>
     
-    <div class="link-box">http://127.0.0.1:5000</div>
+    <div class="link-box" id="urlBox">http://127.0.0.1:5001</div>
     
     <div class="status-pill">
       <span class="dot"></span> Uno &amp; USB Camera Auto-Detect Ready
@@ -118,8 +118,18 @@
   </div>
 
   <script>
-    // Auto-redirect to local dashboard
-    window.location.href = "http://127.0.0.1:5000";
+    function tryRedirect(port) {
+      fetch('http://127.0.0.1:' + port + '/api/status', { mode: 'no-cors' })
+        .then(() => {
+          document.getElementById('launchBtn').href = 'http://127.0.0.1:' + port;
+          document.getElementById('urlBox').innerText = 'http://127.0.0.1:' + port;
+          window.location.href = 'http://127.0.0.1:' + port;
+        })
+        .catch(() => {
+          if (port === 5001) tryRedirect(5000);
+        });
+    }
+    tryRedirect(5001);
   </script>
 </body>
 </html>
