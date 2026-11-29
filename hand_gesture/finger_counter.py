@@ -77,7 +77,7 @@ class FingerGestureDetector:
         1: ("1_FINGER",  "CAM_NUM:1", 3.4, "1 Finger [Odd -> LED1 Pin5]: Fade In/Out"),
         2: ("2_FINGERS", "CAM_NUM:2", 6.0, "2 Fingers [Even -> Pin5+6]: Blink 6s"),
         3: ("3_FINGERS", "CAM_NUM:3", 1.0, "3 Fingers [Odd -> LED1 Pin5]: On 1s"),
-        4: ("4_FINGERS", "CAM_NUM:4", 10.0, "4 Fingers [Even -> Pin5+6]: Blink Pattern 10s"),
+        4: ("4_FINGERS", "CAM_NUM:4", 6.0,  "4 Fingers [Even -> Pin5+6]: Blink Pattern 6s"),
         5: ("PALM",      "CAM_NUM:5", 5.0, "Palm [Odd -> LED1 Pin5]: On 5s"),
     }
 
