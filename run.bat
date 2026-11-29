@@ -13,8 +13,8 @@ if %ERRORLEVEL% EQU 0 (
     echo [*] Cyber-Hub is ALREADY running in the background!
 ) else (
     echo [*] Starting Cyber-Hub AI Engine in background...
-    start /b "" python app.py > "%TEMP%\cyberhub_run.log" 2>&1
-    timeout /t 3 /nobreak >nul
+    powershell -NoProfile -Command "Start-Process python -ArgumentList 'app.py' -WindowStyle Hidden -WorkingDirectory '%~dp0'"
+    ping 127.0.0.1 -n 4 >nul
 )
 
 echo.
