@@ -1,9 +1,9 @@
 @echo off
-title CYBER-HUB // AI Person Tracker & Counter
+title CYBER-HUB // AI Person Tracker ^& Counter
 cd /d "%~dp0"
 
 echo ======================================================================
-echo   CYBER-HUB // AI PERSON TRACKER & ROOM IOT [100%% OFFLINE]
+echo   CYBER-HUB // AI PERSON TRACKER ^& ROOM IOT [100%% OFFLINE]
 echo ======================================================================
 echo.
 
