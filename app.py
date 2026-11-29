@@ -93,7 +93,7 @@ print(f"[Engine] Selected Inference Device: {DEVICE_LABEL}")
 # ---------------------------------------------------------------------------
 # 3. EMBEDDED PRODUCTION ARDUINO UNO FIRMWARE
 # ---------------------------------------------------------------------------
-ARDUINO_SKETCH = """/*
+ARDUINO_SKETCH = r"""/*
   =============================================================================
   MASTER ARDUINO UNO R3 HIGH-PERFORMANCE PRODUCTION FIRMWARE
   AI People & Object Tracker, Room Occupancy & Smart IoT Hub
@@ -103,7 +103,7 @@ ARDUINO_SKETCH = """/*
     - Pin D13: Built-in Room Occupancy LED
     - Pin D8 : 5V Load Relay Module (Active LOW: LOW = ON, HIGH = OFF)
     - Pin D7 : 5V Digital Output / Buzzer
-    - Pin D6 : 3.0V Safe PWM Output (direct 3V LED / transducer)
+    - Pin D6 : 3.0V Safe PWM Hand-Gesture LED Output (direct LED + GND)
     - Serial : COM4 @ 9600 baud (Zero-allocation non-blocking parser)
   =============================================================================
 */
@@ -116,14 +116,16 @@ const int PIN_SERVO    = 9;
 const int PIN_LED      = 13; // Occupancy LED
 const int PIN_RELAY    = 8;  // 5V Load Relay (Active LOW)
 const int PIN_ALARM    = 7;  // 5V Buzzer / Digital Output
-const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Alert
+const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Gesture LED (Pin 6 + GND)
 
 // State Variables
-bool autoMode     = true;
-int  currentAngle = 90;
-int  targetAngle  = 90;
-bool lightState   = false;
-bool alarmState   = false;
+bool autoMode      = true;
+int  currentAngle  = 90;
+int  targetAngle   = 90;
+bool lightState    = false;
+bool alarmState    = false;
+bool led6State     = false;
+unsigned long led6StartTime = 0;
 
 // Zero-allocation serial buffer
 char rxBuffer[36];
@@ -161,16 +163,27 @@ void processCommand(char* cmd) {
     digitalWrite(PIN_RELAY, HIGH); // Active LOW relay open
     Serial.println(F("ACK:LIGHT=OFF"));
   }
+  else if (strcmp(cmd, "LED6_ON") == 0) {
+    led6State = true;
+    led6StartTime = millis();
+    analogWrite(PIN_FIRE_3V, 165);
+    Serial.println(F("ACK:LED6=ON"));
+  }
+  else if (strcmp(cmd, "LED6_OFF") == 0) {
+    led6State = false;
+    analogWrite(PIN_FIRE_3V, 0);
+    Serial.println(F("ACK:LED6=OFF"));
+  }
   else if (strcmp(cmd, "ALARM_ON") == 0 || strcmp(cmd, "BUZZER_ON") == 0) {
     alarmState = true;
     digitalWrite(PIN_ALARM, HIGH);
-    analogWrite(PIN_FIRE_3V, 150);
+    analogWrite(PIN_FIRE_3V, 165);
     Serial.println(F("ACK:ALARM=ON"));
   }
   else if (strcmp(cmd, "ALARM_OFF") == 0 || strcmp(cmd, "BUZZER_OFF") == 0) {
     alarmState = false;
     digitalWrite(PIN_ALARM, LOW);
-    analogWrite(PIN_FIRE_3V, 0);
+    if (!led6State) analogWrite(PIN_FIRE_3V, 0);
     Serial.println(F("ACK:ALARM=OFF"));
   }
   else if (strcmp(cmd, "CENTER") == 0) {
@@ -190,11 +203,14 @@ void processCommand(char* cmd) {
     Serial.print(F(",LIGHT="));
     Serial.print(lightState ? 1 : 0);
     Serial.print(F(",ALARM="));
-    Serial.println(alarmState ? 1 : 0);
+    Serial.print(alarmState ? 1 : 0);
+    Serial.print(F(",LED6="));
+    Serial.println(led6State ? 1 : 0);
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
     alarmState = false;
+    led6State = false;
     digitalWrite(PIN_LED, LOW);
     digitalWrite(PIN_RELAY, HIGH);
     digitalWrite(PIN_ALARM, LOW);
@@ -242,6 +258,15 @@ void loop() {
         rxBuffer[rxIndex++] = c;
       }
     }
+  }
+
+  // Hardware safety failsafe: guarantee Pin 6 Gesture LED auto-offs if serial drops
+  if (led6State && (millis() - led6StartTime >= 5500UL)) {
+    led6State = false;
+    if (!alarmState) {
+      analogWrite(PIN_FIRE_3V, 0);
+    }
+    Serial.println(F("ACK:LED6=OFF"));
   }
 }
 """
@@ -368,6 +393,11 @@ state = {
     # Lighting & Relay
     "led_mode": "AUTO",         # "AUTO", "ON", "OFF"
     "led_on": False,
+
+    # Pin 6 Hand-Gesture LED (lights 5s when finger/palm/hand gesture shown)
+    "hand_detected": False,
+    "gesture_led_on": False,
+    "gesture_led_remaining": 0.0,
     
     # Restricted Virtual Zone (normalized [x1, y1, x2, y2])
     "restricted_zone": {
@@ -666,8 +696,14 @@ def ai_tracking_loop():
     # Optimize CPU multi-threading for 8-core / 16-thread architecture
     torch.set_num_threads(6)
     # Offline YOLOv11 nano model loading (strictly offline, zero internet required)
-    model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolo11n.pt")
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    model_path = os.path.join(base_dir, "yolo11n.pt")
     model = YOLO(model_path)
+
+    # Offline Hand / Finger / Palm Gesture Detector (YOLO hand model)
+    hand_model_path = os.path.join(base_dir, "hand_yolov8n.pt")
+    hand_model = YOLO(hand_model_path) if os.path.exists(hand_model_path) else None
+    print(f"[AI Engine] Hand/Gesture Detector: {'READY (Offline)' if hand_model else 'DISABLED (model missing)'}")
     
     entry_times = {}
     last_positions = {}
@@ -682,6 +718,13 @@ def ai_tracking_loop():
     # Debounced Lighting and Search State Variables
     last_light_eval_time = 0.0
     presence_confirm_count = 0
+
+    # Hand Gesture -> Pin 6 LED 5-Second Pulse Timer
+    gesture_led_active = False
+    gesture_led_off_time = 0.0
+    gesture_cooldown_until = 0.0
+    hand_confirm_count = 0
+    hand_detected_now = False
     
     # Real Camera Tracker Control Engine (Deadband Auto-Centering + Hold)
     is_actively_recentering = False
@@ -769,7 +812,48 @@ def ai_tracking_loop():
                         "conf": float(cnf)
                     })
 
-            # 2. Handheld Object Tracker Turned Off - 100% Focused on Person Tracking
+            # 2. Offline Hand / Finger / Palm Gesture Detection -> Pin 6 LED (5s ON, then OFF)
+            if hand_model is not None and (frame_counter % 2 == 1):
+                hand_res = hand_model.predict(
+                    frame,
+                    imgsz=320,
+                    conf=0.38,
+                    device=INFER_DEVICE,
+                    verbose=False,
+                )
+                hand_detected_now = bool(
+                    len(hand_res) > 0
+                    and hand_res[0].boxes is not None
+                    and len(hand_res[0].boxes) > 0
+                )
+                if hand_detected_now:
+                    hand_confirm_count = min(5, hand_confirm_count + 1)
+                else:
+                    hand_confirm_count = 0
+
+            state["hand_detected"] = hand_detected_now
+
+            if gesture_led_active:
+                if now >= gesture_led_off_time:
+                    gesture_led_active = False
+                    gesture_cooldown_until = now + 0.8
+                    hand_confirm_count = 0
+                    state["gesture_led_on"] = False
+                    state["gesture_led_remaining"] = 0.0
+                    send_arduino("LED6_OFF")
+                else:
+                    state["gesture_led_on"] = True
+                    state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
+            else:
+                state["gesture_led_on"] = False
+                state["gesture_led_remaining"] = 0.0
+                if (now >= gesture_cooldown_until) and (hand_confirm_count >= 2):
+                    gesture_led_active = True
+                    gesture_led_off_time = now + 5.0
+                    state["gesture_led_on"] = True
+                    state["gesture_led_remaining"] = 5.0
+                    send_arduino("LED6_ON")
+
             detected_objects = []
 
             # 3. People Dwell Time & Activity Tracking
@@ -1253,6 +1337,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <div class="badge cyan" id="badgeEngine">ENGINE: LOADING</div>
       <div class="badge" id="badgeArduino"><span class="dot"></span>ARDUINO: CONNECTING</div>
       <div class="badge ok" id="badgeCamera">CAM: USB HD</div>
+      <div class="badge" id="badgeGestureLed">PIN 6 LED: OFF</div>
       <div class="badge ok" id="badgeTrackState">TRACKING: AUTO</div>
     </div>
   </header>
@@ -1530,6 +1615,17 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             const isUsb = d.camera_name && (d.camera_name.toLowerCase().includes('hd') || d.camera_name.toLowerCase().includes('usb'));
             camBadge.innerText = 'CAM: ' + (d.camera_name || ('Index ' + d.camera_idx));
             camBadge.className = 'badge ' + (isUsb ? 'ok' : 'amber');
+          }
+
+          const gestBadge = document.getElementById('badgeGestureLed');
+          if (gestBadge) {
+            if (d.gesture_led_on) {
+              gestBadge.innerText = 'PIN 6 LED (HAND): ON (' + (d.gesture_led_remaining || 0).toFixed(1) + 's)';
+              gestBadge.className = 'badge ok';
+            } else {
+              gestBadge.innerText = d.hand_detected ? 'PIN 6 LED: TRIGGERING...' : 'PIN 6 LED: READY';
+              gestBadge.className = d.hand_detected ? 'badge cyan' : 'badge';
+            }
           }
 
           const trackBadge = document.getElementById('badgeTrackState');
