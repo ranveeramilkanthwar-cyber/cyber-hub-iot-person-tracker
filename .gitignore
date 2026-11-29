@@ -1,0 +1,17 @@
+# Python cache & compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+# Local runtime logs & snapshots
+*.log
+static/snapshots/*.jpg
+static/snapshots/*.jpeg
+static/snapshots/*.png
+!static/snapshots/.gitkeep
+
+# OS specific files
+.DS_Store
+Thumbs.db
+desktop.ini
