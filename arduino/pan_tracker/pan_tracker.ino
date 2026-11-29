@@ -4,12 +4,13 @@
   AI People & Object Tracker, Room Occupancy & Smart IoT Hub
   -----------------------------------------------------------------------------
   Hardware Pinout:
+    - Pin D2 : TTP223 Touch Sensor SIG (INPUT, Active HIGH)
+    - Pin D5 : LED 1 Primary Output (3.3V safe PWM LED_MAX=160; Odd & Even)
+    - Pin D6 : LED 2 Secondary Output (3.3V safe PWM LED_MAX=160; Even ONLY)
     - Pin D9 : SG90 Micro Servo PWM (Signal, 544-2400us, constrained 10°-170°)
     - Pin D13: Built-in Room Occupancy LED
     - Pin D8 : 5V Load Relay Module (Active LOW: LOW = ON, HIGH = OFF)
     - Pin D7 : 5V Digital Output / Buzzer
-    - Pin D6 : 3.0V Safe PWM Finger-Gesture LED #1 (Odd & Even gestures)
-    - Pin D5 : 3.0V Safe PWM Finger-Gesture LED #2 (Even gestures: 2 & 4 fingers)
     - Serial : COM4 @ 9600 baud (Zero-allocation non-blocking parser)
   =============================================================================
 */
@@ -18,100 +19,276 @@
 
 Servo panServo;
 
+const int PIN_TOUCH    = 2;  // TTP223 Touch Sensor SIG
+const int PIN_LED1     = 5;  // Primary LED (Odd & Even)
+const int PIN_LED2     = 6;  // Secondary LED (Even ONLY)
+const int PIN_ALARM    = 7;  // 5V Buzzer / Digital Output
+const int PIN_RELAY    = 8;  // 5V Load Relay (Active LOW)
 const int PIN_SERVO    = 9;
 const int PIN_LED      = 13; // Occupancy LED
-const int PIN_RELAY    = 8;  // 5V Load Relay (Active LOW)
-const int PIN_ALARM    = 7;  // 5V Buzzer / Digital Output
-const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Gesture LED 1 (Pin 6 + GND)
-const int PIN_LED5_3V  = 5;  // 3.0V Safe PWM Gesture LED 2 (Pin 5 + GND)
 
-// State Variables
-bool autoMode      = true;
-int  currentAngle  = 90;
-int  targetAngle   = 90;
-bool lightState    = false;
-bool alarmState    = false;
+// ~3.2V safe PWM duty cycle for bare 3.3V LEDs without resistors.
+// Change to 255 if using 220-ohm series resistors on each LED.
+const int LED_MAX = 160;
 
-// Pin 6 & Pin 5 Finger-Gesture LED State Machine (non-blocking millis engine)
-enum Led6Mode {
-  L6_OFF     = 0,
-  L6_SOLID   = 1, // Solid ON (Palm=5s, 3-finger=1s)
-  L6_BLINK6  = 2, // Continuous blink for 6s (2-finger -> BOTH Pin 5 & Pin 6)
-  L6_FADE    = 3, // Slowly brighten then slowly off (1-finger -> Pin 6 only)
-  L6_BLINK10 = 4  // Double-pulse blink format for 10s (4-finger -> BOTH Pin 5 & Pin 6)
-};
-Led6Mode      led6Mode      = L6_OFF;
-bool          ledDual       = false; // false = Pin 6 only (odd/palm), true = Pin 5 & Pin 6 (even)
-unsigned long led6StartTime = 0;
-unsigned long led6Duration  = 0;
-int           lastLed6Pwm   = -1;
+// Touch timing constants (non-blocking millis)
+const unsigned long DEBOUNCE_MS    = 20;
+const unsigned long TAP_MIN_MS     = 40;
+const unsigned long TAP_MAX_MS     = 800;
+const unsigned long LOCK_WINDOW_MS = 1200;
+const unsigned long RESET_HOLD_MS  = 1500;
+const unsigned long TAP_FLASH_MS   = 50;
+
+// Hardware State Variables
+bool autoMode     = true;
+int  currentAngle = 90;
+int  targetAngle  = 90;
+bool lightState   = false;
+bool alarmState   = false;
+
+// Touch Sensor Debounce & Counter State
+int           lastRawTouch       = LOW;
+int           debouncedTouch     = LOW;
+unsigned long lastDebounceTime   = 0;
+bool          touchPressed       = false;
+unsigned long pressStartTime     = 0;
+bool          longResetTriggered = false;
+int           currentTaps        = 0;
+unsigned long lastTapReleaseTime = 0;
+unsigned long tapFlashUntil      = 0;
+
+// Arbitration ("One at a time"): Touch vs. Camera
+enum InputSource { SRC_NONE = 0, SRC_TOUCH = 1, SRC_CAMERA = 2 };
+InputSource   activeSource     = SRC_NONE;
+int           activeNumber     = 0;
+unsigned long patternStartTime = 0;
+unsigned long cameraDurationMs = 0; // 0 = continuous loop (Touch), >0 = timed (Camera)
+int           lastPwm1         = -1;
+int           lastPwm2         = -1;
 
 // Zero-allocation serial buffer
 char rxBuffer[36];
 byte rxIndex = 0;
 
-void setLed6Pwm(int pwm) {
-  pwm = constrain(pwm, 0, 255);
-  if (pwm != lastLed6Pwm) {
-    lastLed6Pwm = pwm;
-    analogWrite(PIN_FIRE_3V, pwm);
-    analogWrite(PIN_LED5_3V, ledDual ? pwm : 0);
+void writePatternLeds(int pwm1, int pwm2) {
+  pwm1 = constrain(pwm1, 0, LED_MAX);
+  pwm2 = constrain(pwm2, 0, LED_MAX);
+  if (alarmState) {
+    pwm2 = LED_MAX;
+  }
+  if (pwm1 != lastPwm1) {
+    lastPwm1 = pwm1;
+    analogWrite(PIN_LED1, pwm1);
+  }
+  if (pwm2 != lastPwm2) {
+    lastPwm2 = pwm2;
+    analogWrite(PIN_LED2, pwm2);
   }
 }
 
-void startLed6Mode(Led6Mode mode, unsigned long durationMs, bool dual, const __FlashStringHelper* ackMsg) {
-  led6Mode = mode;
-  ledDual = dual;
-  if (!dual) {
-    analogWrite(PIN_LED5_3V, 0);
+void setOddEvenOutput(int level) {
+  if (activeNumber <= 0) {
+    writePatternLeds(0, 0);
+    return;
   }
-  led6StartTime = millis();
-  led6Duration = durationMs;
-  lastLed6Pwm = -1;
-  Serial.println(ackMsg);
+  bool isEven = ((activeNumber % 2) == 0);
+  // Global Odd rule: LED 2 (Pin 6) stays strictly 0 (OFF) on odd numbers
+  writePatternLeds(level, isEven ? level : 0);
 }
 
-void updateLed6() {
-  if (led6Mode == L6_OFF) {
-    if (!alarmState) setLed6Pwm(0);
-    return;
+void handleTouchInput(unsigned long now) {
+  int raw = digitalRead(PIN_TOUCH);
+
+  if (raw != lastRawTouch) {
+    lastDebounceTime = now;
+    lastRawTouch = raw;
   }
 
-  unsigned long elapsed = millis() - led6StartTime;
-  if (elapsed >= led6Duration) {
-    led6Mode = L6_OFF;
-    ledDual = false;
-    analogWrite(PIN_LED5_3V, 0);
-    if (!alarmState) setLed6Pwm(0);
-    Serial.println(F("ACK:LED6=DONE"));
-    return;
-  }
+  if ((now - lastDebounceTime) >= DEBOUNCE_MS && raw != debouncedTouch) {
+    debouncedTouch = raw;
 
-  if (led6Mode == L6_SOLID) {
-    setLed6Pwm(200);
-  }
-  else if (led6Mode == L6_BLINK6) {
-    // 2 fingers (even): continuous steady blink on Pin 5 & Pin 6 for 6s
-    setLed6Pwm((elapsed % 400UL) < 200UL ? 205 : 0);
-  }
-  else if (led6Mode == L6_FADE) {
-    // 1 finger (odd): slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms) on Pin 6
-    int pwm = 0;
-    if (elapsed < 1500UL) {
-      pwm = (int)((elapsed * 225UL) / 1500UL);
-    } else if (elapsed < 1800UL) {
-      pwm = 225;
+    if (debouncedTouch == HIGH) {
+      // Rising edge: immediately interrupt active pattern & claim touch control
+      touchPressed = true;
+      pressStartTime = now;
+      longResetTriggered = false;
+      if (activeNumber != 0 || activeSource != SRC_NONE) {
+        activeNumber = 0;
+        activeSource = SRC_TOUCH;
+        cameraDurationMs = 0;
+        writePatternLeds(0, 0);
+        Serial.println("TOUCH:INTERRUPT");
+      }
     } else {
-      unsigned long fadeOut = elapsed - 1800UL;
-      pwm = (fadeOut < 1500UL) ? (int)(225UL - (fadeOut * 225UL) / 1500UL) : 0;
+      // Falling edge: validate tap pulse between 40ms and 800ms
+      touchPressed = false;
+      unsigned long heldMs = now - pressStartTime;
+      if (!longResetTriggered && heldMs >= TAP_MIN_MS && heldMs <= TAP_MAX_MS) {
+        currentTaps++;
+        lastTapReleaseTime = now;
+        tapFlashUntil = now + TAP_FLASH_MS; // 50ms acknowledgment flash
+        Serial.print("TOUCH:TAP=");
+        Serial.println(currentTaps);
+      }
     }
-    setLed6Pwm(pwm);
   }
-  else if (led6Mode == L6_BLINK10) {
-    // 4 fingers (even): formatted double-pulse blinks on Pin 5 & Pin 6 for 10s
-    unsigned long slot = elapsed % 1000UL;
-    bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
-    setLed6Pwm(on ? 205 : 0);
+
+  // Long press hold (>= 1500ms): immediate reset
+  if (touchPressed && !longResetTriggered && (now - pressStartTime >= RESET_HOLD_MS)) {
+    longResetTriggered = true;
+    currentTaps = 0;
+    activeNumber = 0;
+    activeSource = SRC_NONE;
+    cameraDurationMs = 0;
+    tapFlashUntil = 0;
+    writePatternLeds(0, 0);
+    Serial.println("RESET - ALL LEDS OFF");
+  }
+
+  // Auto-lock once user pauses tapping for 1200ms
+  if (!touchPressed && currentTaps > 0 && (now - lastTapReleaseTime >= LOCK_WINDOW_MS)) {
+    activeNumber = currentTaps;
+    currentTaps = 0;
+    tapFlashUntil = 0;
+    activeSource = SRC_TOUCH;
+    cameraDurationMs = 0;
+    patternStartTime = now;
+
+    Serial.print("TOUCH:LOCK=");
+    Serial.print(activeNumber);
+    Serial.print(",PARITY=");
+    Serial.println((activeNumber % 2 == 0) ? "EVEN" : "ODD");
+  }
+}
+
+void updateLedPattern(unsigned long now) {
+  if (now < tapFlashUntil) {
+    writePatternLeds(LED_MAX, 0);
+    return;
+  }
+
+  if (activeNumber <= 0) {
+    writePatternLeds(0, 0);
+    return;
+  }
+
+  unsigned long elapsed = now - patternStartTime;
+
+  // Camera gesture patterns have fixed auto-off durations; Touch loops continuously
+  if (activeSource == SRC_CAMERA) {
+    if (cameraDurationMs > 0 && elapsed >= cameraDurationMs) {
+      activeNumber = 0;
+      activeSource = SRC_NONE;
+      cameraDurationMs = 0;
+      writePatternLeds(0, 0);
+      Serial.println("ACK:LED_DONE");
+      return;
+    }
+
+    switch (activeNumber) {
+      case 1: {
+        // Camera 1 finger (Odd -> LED1 Pin 5): slowly brighten then slowly off (~3.4s)
+        int pwm = 0;
+        if (elapsed < 1500UL) {
+          pwm = (int)((elapsed * (unsigned long)LED_MAX) / 1500UL);
+        } else if (elapsed < 1800UL) {
+          pwm = LED_MAX;
+        } else {
+          unsigned long fadeOut = elapsed - 1800UL;
+          pwm = (fadeOut < 1500UL) ? (int)(LED_MAX - (fadeOut * (unsigned long)LED_MAX) / 1500UL) : 0;
+        }
+        setOddEvenOutput(pwm);
+        return;
+      }
+      case 2:
+        // Camera 2 fingers (Even -> Pin 5 + Pin 6): continuous blink for 6s
+        setOddEvenOutput(((elapsed % 400UL) < 200UL) ? LED_MAX : 0);
+        return;
+      case 3:
+        // Camera 3 fingers (Odd -> LED1 Pin 5): ON 1s then OFF
+        setOddEvenOutput(LED_MAX);
+        return;
+      case 4: {
+        // Camera 4 fingers (Even -> Pin 5 + Pin 6): formatted double-pulse blinks 10s
+        unsigned long slot = elapsed % 1000UL;
+        bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
+        setOddEvenOutput(on ? LED_MAX : 0);
+        return;
+      }
+      case 5:
+        // Camera Palm/5 fingers (Odd -> LED1 Pin 5): ON 5s then OFF
+        setOddEvenOutput(LED_MAX);
+        return;
+      default:
+        break;
+    }
+  }
+
+  // Unified non-blocking Touch Sensor Pattern State Machine (1..8 + N>=9)
+  switch (activeNumber) {
+    case 1:
+      // 1 (Odd - LED1 only): Steady Solid ON
+      setOddEvenOutput(LED_MAX);
+      break;
+
+    case 2:
+      // 2 (Even - Both LEDs): Steady Solid ON
+      setOddEvenOutput(LED_MAX);
+      break;
+
+    case 3:
+      // 3 (Odd - LED1 only): Slow Rhythmic Blink (600ms ON, 600ms OFF)
+      setOddEvenOutput(((elapsed % 1200UL) < 600UL) ? LED_MAX : 0);
+      break;
+
+    case 4: {
+      // 4 (Even - Both LEDs): Double Heartbeat Flash (2x150ms + 800ms pause)
+      unsigned long slot = elapsed % 1250UL;
+      bool on = (slot < 150UL) || (slot >= 300UL && slot < 450UL);
+      setOddEvenOutput(on ? LED_MAX : 0);
+      break;
+    }
+
+    case 5:
+      // 5 (Odd - LED1 only): Fast Strobe Pulse (120ms ON, 120ms OFF)
+      setOddEvenOutput(((elapsed % 240UL) < 120UL) ? LED_MAX : 0);
+      break;
+
+    case 6: {
+      // 6 (Even - Both LEDs): Smooth Breathing Fade (0 -> LED_MAX -> 0 over 1.5s)
+      unsigned long slot = elapsed % 1500UL;
+      int pwm = (slot < 750UL)
+                  ? (int)((slot * (unsigned long)LED_MAX) / 750UL)
+                  : (int)(((1500UL - slot) * (unsigned long)LED_MAX) / 750UL);
+      setOddEvenOutput(pwm);
+      break;
+    }
+
+    case 7: {
+      // 7 (Odd - LED1 only): Triple Burst (3 quick 150ms blinks + 900ms OFF pause)
+      unsigned long slot = elapsed % 1650UL;
+      bool on = (slot < 750UL) && ((slot % 300UL) < 150UL);
+      setOddEvenOutput(on ? LED_MAX : 0);
+      break;
+    }
+
+    case 8: {
+      // 8 (Even - Both LEDs): Long-Short Morse Wave (700 ON, 200 OFF, 200 ON, 700 OFF)
+      unsigned long slot = elapsed % 1800UL;
+      bool on = (slot < 700UL) || (slot >= 900UL && slot < 1100UL);
+      setOddEvenOutput(on ? LED_MAX : 0);
+      break;
+    }
+
+    default: {
+      // N >= 9: Blink N exact times (200ms ON/OFF) + 1200ms pause
+      unsigned long blinkSpan = (unsigned long)activeNumber * 400UL;
+      unsigned long period    = blinkSpan + 1000UL;
+      unsigned long slot      = elapsed % period;
+      bool on = (slot < blinkSpan) && ((slot % 400UL) < 200UL);
+      setOddEvenOutput(on ? LED_MAX : 0);
+      break;
+    }
   }
 }
 
@@ -124,128 +301,146 @@ void processCommand(char* cmd) {
     targetAngle = angle;
     currentAngle = angle;
     panServo.write(angle);
-    Serial.print(F("ACK:PAN="));
+    Serial.print("ACK:PAN=");
     Serial.println(angle);
   }
   else if (strcmp(cmd, "MODE:AUTO") == 0) {
     autoMode = true;
-    Serial.println(F("ACK:MODE=AUTO"));
+    Serial.println("ACK:MODE=AUTO");
   }
   else if (strcmp(cmd, "MODE:MANUAL") == 0) {
     autoMode = false;
-    Serial.println(F("ACK:MODE=MANUAL"));
+    Serial.println("ACK:MODE=MANUAL");
   }
   else if (strcmp(cmd, "LIGHT_ON") == 0) {
     lightState = true;
     digitalWrite(PIN_LED, HIGH);
-    digitalWrite(PIN_RELAY, LOW); // Active LOW relay closed
-    Serial.println(F("ACK:LIGHT=ON"));
+    digitalWrite(PIN_RELAY, LOW);
+    Serial.println("ACK:LIGHT=ON");
   }
   else if (strcmp(cmd, "LIGHT_OFF") == 0) {
     lightState = false;
     digitalWrite(PIN_LED, LOW);
-    digitalWrite(PIN_RELAY, HIGH); // Active LOW relay open
-    Serial.println(F("ACK:LIGHT=OFF"));
+    digitalWrite(PIN_RELAY, HIGH);
+    Serial.println("ACK:LIGHT=OFF");
   }
-  else if (strcmp(cmd, "LED6:FADE") == 0) {
-    startLed6Mode(L6_FADE, 3400UL, false, F("ACK:LED6=FADE,PINS=6"));
+  else if (strncmp(cmd, "CAM_NUM:", 8) == 0) {
+    // Yield to active physical touch sequence ("one at a time")
+    if (touchPressed || currentTaps > 0) {
+      Serial.println("BUSY:TOUCH_ACTIVE");
+      return;
+    }
+    int n = atoi(cmd + 8);
+    if (n <= 0) {
+      activeNumber = 0;
+      activeSource = SRC_NONE;
+      cameraDurationMs = 0;
+      writePatternLeds(0, 0);
+      Serial.println("ACK:LED_OFF");
+      return;
+    }
+    activeNumber = n;
+    activeSource = SRC_CAMERA;
+    patternStartTime = millis();
+    if (n == 1)      cameraDurationMs = 3400UL;
+    else if (n == 2) cameraDurationMs = 6000UL;
+    else if (n == 3) cameraDurationMs = 1000UL;
+    else if (n == 4) cameraDurationMs = 10000UL;
+    else if (n == 5) cameraDurationMs = 5000UL;
+    else             cameraDurationMs = 0; // loop custom numbers N>=6
+    Serial.print("ACK:CAM_NUM=");
+    Serial.print(n);
+    Serial.print(",PARITY=");
+    Serial.println((n % 2 == 0) ? "EVEN" : "ODD");
   }
-  else if (strcmp(cmd, "LED6:BLINK6") == 0) {
-    startLed6Mode(L6_BLINK6, 6000UL, true, F("ACK:LED6=BLINK6,PINS=5+6"));
-  }
-  else if (strcmp(cmd, "LED6:ON1") == 0) {
-    startLed6Mode(L6_SOLID, 1000UL, false, F("ACK:LED6=ON1,PINS=6"));
-  }
-  else if (strcmp(cmd, "LED6:BLINK10") == 0) {
-    startLed6Mode(L6_BLINK10, 10000UL, true, F("ACK:LED6=BLINK10,PINS=5+6"));
-  }
-  else if (strcmp(cmd, "LED6:ON5") == 0 || strcmp(cmd, "LED6_ON") == 0) {
-    startLed6Mode(L6_SOLID, 5000UL, false, F("ACK:LED6=ON5,PINS=6"));
-  }
-  else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED6:OFF") == 0) {
-    led6Mode = L6_OFF;
-    ledDual = false;
-    analogWrite(PIN_LED5_3V, 0);
-    if (!alarmState) setLed6Pwm(0);
-    Serial.println(F("ACK:LED6=OFF"));
+  else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED_OFF") == 0) {
+    activeNumber = 0;
+    activeSource = SRC_NONE;
+    cameraDurationMs = 0;
+    writePatternLeds(0, 0);
+    Serial.println("ACK:LED_OFF");
   }
   else if (strcmp(cmd, "ALARM_ON") == 0 || strcmp(cmd, "BUZZER_ON") == 0) {
     alarmState = true;
     digitalWrite(PIN_ALARM, HIGH);
-    setLed6Pwm(180);
-    Serial.println(F("ACK:ALARM=ON"));
+    writePatternLeds(lastPwm1 > 0 ? lastPwm1 : 0, LED_MAX);
+    Serial.println("ACK:ALARM=ON");
   }
   else if (strcmp(cmd, "ALARM_OFF") == 0 || strcmp(cmd, "BUZZER_OFF") == 0) {
     alarmState = false;
     digitalWrite(PIN_ALARM, LOW);
-    if (led6Mode == L6_OFF) setLed6Pwm(0);
-    Serial.println(F("ACK:ALARM=OFF"));
+    lastPwm2 = -1;
+    Serial.println("ACK:ALARM=OFF");
   }
   else if (strcmp(cmd, "CENTER") == 0) {
     targetAngle = 90;
     currentAngle = 90;
     panServo.write(90);
-    Serial.println(F("ACK:CENTER=90"));
+    Serial.println("ACK:CENTER=90");
   }
   else if (strcmp(cmd, "PING") == 0) {
-    Serial.println(F("PONG"));
+    Serial.println("PONG");
   }
   else if (strcmp(cmd, "STATUS") == 0) {
-    Serial.print(F("STATUS:MODE="));
-    Serial.print(autoMode ? F("AUTO") : F("MANUAL"));
-    Serial.print(F(",ANGLE="));
+    Serial.print("STATUS:MODE=");
+    Serial.print(autoMode ? "AUTO" : "MANUAL");
+    Serial.print(",ANGLE=");
     Serial.print(currentAngle);
-    Serial.print(F(",LIGHT="));
+    Serial.print(",LIGHT=");
     Serial.print(lightState ? 1 : 0);
-    Serial.print(F(",ALARM="));
-    Serial.print(alarmState ? 1 : 0);
-    Serial.print(F(",LED6_MODE="));
-    Serial.print((int)led6Mode);
-    Serial.print(F(",DUAL="));
-    Serial.println(ledDual ? 1 : 0);
+    Serial.print(",SRC=");
+    Serial.print(activeSource == SRC_TOUCH ? "TOUCH" : (activeSource == SRC_CAMERA ? "CAMERA" : "NONE"));
+    Serial.print(",NUM=");
+    Serial.print(activeNumber);
+    Serial.print(",PARITY=");
+    Serial.println(activeNumber <= 0 ? "OFF" : ((activeNumber % 2 == 0) ? "EVEN" : "ODD"));
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
     alarmState = false;
-    led6Mode = L6_OFF;
-    ledDual = false;
+    currentTaps = 0;
+    activeNumber = 0;
+    activeSource = SRC_NONE;
+    cameraDurationMs = 0;
+    tapFlashUntil = 0;
     digitalWrite(PIN_LED, LOW);
     digitalWrite(PIN_RELAY, HIGH);
     digitalWrite(PIN_ALARM, LOW);
-    analogWrite(PIN_LED5_3V, 0);
-    setLed6Pwm(0);
+    writePatternLeds(0, 0);
     targetAngle = 90;
     currentAngle = 90;
     panServo.write(90);
-    Serial.println(F("ACK:RESET=OK"));
+    Serial.println("ACK:RESET=OK");
   }
 }
 
 void setup() {
   Serial.begin(9600);
 
+  pinMode(PIN_TOUCH, INPUT);
+  pinMode(PIN_LED1, OUTPUT);
+  pinMode(PIN_LED2, OUTPUT);
   pinMode(PIN_LED, OUTPUT);
   pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_ALARM, OUTPUT);
-  pinMode(PIN_FIRE_3V, OUTPUT);
-  pinMode(PIN_LED5_3V, OUTPUT);
 
   digitalWrite(PIN_LED, LOW);
   digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
   digitalWrite(PIN_ALARM, LOW);
-  analogWrite(PIN_LED5_3V, 0);
-  setLed6Pwm(0);
+  writePatternLeds(0, 0);
 
   panServo.write(90);
   panServo.attach(PIN_SERVO, 544, 2400);
   currentAngle = 90;
   targetAngle = 90;
 
-  Serial.println(F("SYSTEM_READY:ARDUINO_UNO_HUB"));
+  Serial.println("SYSTEM_READY:ARDUINO_UNO_HUB");
 }
 
 void loop() {
-  // Non-blocking serial packet parser (100% zero heap allocation)
+  unsigned long now = millis();
+
+  // 1. Non-blocking serial parser (Camera gestures & Cyber-Hub control)
   while (Serial.available() > 0) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
@@ -261,6 +456,9 @@ void loop() {
     }
   }
 
-  // Non-blocking Pin 6 Gesture LED animation runner
-  updateLed6();
+  // 2. Non-blocking Touch Sensor tap & hold state machine (Pin D2)
+  handleTouchInput(now);
+
+  // 3. Non-blocking Odd/Even LED pattern runner (Pin D5 + Pin D6)
+  updateLedPattern(now);
 }
