@@ -81,7 +81,7 @@ class FingerGestureDetector:
         5: ("PALM",      "CAM_NUM:5", 5.0, "Palm [Odd -> LED1 Pin5]: On 5s"),
     }
 
-    def __init__(self, palm_score=0.42, pose_conf=0.42):
+    def __init__(self, palm_score=0.36, pose_conf=0.36):
         palm_onnx = os.path.join(_DIR, "palm_detection_mediapipe_2023feb.onnx")
         pose_onnx = os.path.join(_DIR, "handpose_estimation_mediapipe_2023feb.onnx")
         if not (os.path.exists(palm_onnx) and os.path.exists(pose_onnx)):
@@ -100,10 +100,21 @@ class FingerGestureDetector:
         """
         Detects clearest hand in frame and returns (finger_count, label)
         where finger_count is in 0..5, or (None, 'NONE') if no hand seen.
+        Includes automatic border-padding fallback for close-up hands near lens/edges.
         """
+        img_for_infer = frame_bgr
         palms = self.palm_detector.infer(frame_bgr)
         if palms is None or len(palms) == 0:
-            return None, "NONE"
+            # Close-up hands often fill frame with wrist at edge; border padding helps BlazePalm lock on
+            h, w = frame_bgr.shape[:2]
+            pad_y, pad_x = max(40, h // 4), max(40, w // 4)
+            import cv2 as _cv
+            img_for_infer = _cv.copyMakeBorder(
+                frame_bgr, pad_y, pad_y, pad_x, pad_x, _cv.BORDER_CONSTANT, value=(0, 0, 0)
+            )
+            palms = self.palm_detector.infer(img_for_infer)
+            if palms is None or len(palms) == 0:
+                return None, "NONE"
 
         # Pick largest palm detection
         best_palm = max(
@@ -111,7 +122,7 @@ class FingerGestureDetector:
             key=lambda p: max(0.0, (p[2] - p[0])) * max(0.0, (p[3] - p[1])),
         )
         try:
-            handpose = self.pose_detector.infer(frame_bgr, best_palm)
+            handpose = self.pose_detector.infer(img_for_infer, best_palm)
         except Exception:
             return None, "NONE"
 
