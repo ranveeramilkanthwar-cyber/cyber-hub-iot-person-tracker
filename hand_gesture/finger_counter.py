@@ -74,11 +74,11 @@ class FingerGestureDetector:
     """100% offline OpenCV DNN palm + 21-landmark hand gesture finger counter."""
 
     GESTURE_MAP = {
-        1: ("1_FINGER",  "LED6:FADE",    3.4, "1 Finger [Pin 6]: Fade In/Out"),
-        2: ("2_FINGERS", "LED6:BLINK6",  6.0, "2 Fingers [Pin 5+6]: Blink 6s"),
-        3: ("3_FINGERS", "LED6:ON1",     1.0, "3 Fingers [Pin 6]: On 1s"),
-        4: ("4_FINGERS", "LED6:BLINK10", 10.0, "4 Fingers [Pin 5+6]: Blink Pattern 10s"),
-        5: ("PALM",      "LED6:ON5",     5.0, "Palm [Pin 6]: On 5s"),
+        1: ("1_FINGER",  "CAM_NUM:1", 3.4, "1 Finger [Odd -> LED1 Pin5]: Fade In/Out"),
+        2: ("2_FINGERS", "CAM_NUM:2", 6.0, "2 Fingers [Even -> Pin5+6]: Blink 6s"),
+        3: ("3_FINGERS", "CAM_NUM:3", 1.0, "3 Fingers [Odd -> LED1 Pin5]: On 1s"),
+        4: ("4_FINGERS", "CAM_NUM:4", 10.0, "4 Fingers [Even -> Pin5+6]: Blink Pattern 10s"),
+        5: ("PALM",      "CAM_NUM:5", 5.0, "Palm [Odd -> LED1 Pin5]: On 5s"),
     }
 
     def __init__(self, palm_score=0.42, pose_conf=0.42):
