@@ -127,8 +127,8 @@ const int PIN_LED      = 13; // Occupancy LED
 const int LED_MAX = 160;
 
 // Touch timing constants (non-blocking millis)
-const unsigned long DEBOUNCE_MS    = 20;
-const unsigned long TAP_MIN_MS     = 40;
+const unsigned long DEBOUNCE_MS    = 15;
+const unsigned long TAP_MIN_MS     = 20;
 const unsigned long TAP_MAX_MS     = 800;
 const unsigned long LOCK_WINDOW_MS = 1200;
 const unsigned long RESET_HOLD_MS  = 1500;
@@ -450,6 +450,20 @@ void processCommand(char* cmd) {
     Serial.print(n);
     Serial.print(",PARITY=");
     Serial.println((n % 2 == 0) ? "EVEN" : "ODD");
+  }
+  else if (strncmp(cmd, "TOUCH_NUM:", 10) == 0) {
+    int n = atoi(cmd + 10);
+    if (n > 0) {
+      currentTaps = 0;
+      activeNumber = n;
+      activeSource = SRC_TOUCH;
+      cameraDurationMs = 0;
+      patternStartTime = millis();
+      Serial.print("TOUCH:LOCK=");
+      Serial.print(activeNumber);
+      Serial.print(",PARITY=");
+      Serial.println((activeNumber % 2 == 0) ? "EVEN" : "ODD");
+    }
   }
   else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED_OFF") == 0) {
     activeNumber = 0;
@@ -1050,7 +1064,7 @@ def ai_tracking_loop():
     # Offline Finger-Count Gesture Detector (OpenCV MediaPipe Palm + 21-Landmark ONNX)
     try:
         from hand_gesture.finger_counter import FingerGestureDetector
-        gesture_detector = FingerGestureDetector(palm_score=0.42, pose_conf=0.42)
+        gesture_detector = FingerGestureDetector(palm_score=0.36, pose_conf=0.36)
         print(f"[AI Engine] Finger Gesture Detector: READY (Offline ONNX, OpenCV {cv2.__version__})")
     except Exception as e:
         gesture_detector = None
@@ -1075,6 +1089,7 @@ def ai_tracking_loop():
     active_gesture_fingers = None
     gesture_led_off_time = 0.0
     gesture_cooldown_until = 0.0
+    last_hand_seen_time = 0.0
     candidate_fingers = None
     candidate_streak = 0
     detected_fingers = None
@@ -1184,6 +1199,8 @@ def ai_tracking_loop():
             state["hand_detected"] = detected_fingers is not None
             state["finger_count"] = int(detected_fingers or 0)
             state["gesture_name"] = detected_label
+            if detected_fingers is not None:
+                last_hand_seen_time = now
 
             # Yield immediately if Touch Sensor owns or interrupted the LEDs
             if state.get("touch_busy") or state.get("input_source") == "TOUCH":
@@ -1419,41 +1436,47 @@ def ai_tracking_loop():
 
                 else:
                     # TARGET OUT OF VIEW / NOTHING IN FRAME
-                    time_since_target = now - last_target_seen_time
-
-                    if time_since_target < 1.0:
-                        # OUT-OF-FRAME EDGE TRACKING:
-                        # The person just walked out of frame! Smoothly turn in the direction they left!
-                        tracker_state = "EDGE_TRACK"
-                        chase_dir = last_exit_direction
-                        if state["invert_servo"]:
-                            chase_dir = -chase_dir
-
-                        if now - last_search_tick >= 0.045:
-                            last_search_tick = now
-                            smooth_pan_float = max(10.0, min(170.0, smooth_pan_float + chase_dir * 1.0))
-                            target_angle = int(round(smooth_pan_float))
-
-                        target_lbl = f"Tracking Out-of-Frame ({'RIGHT' if last_exit_direction > 0 else 'LEFT'})..."
-                        
-
+                    if (now - last_hand_seen_time) < 2.5:
+                        # Hold servo steady when a hand gesture is being shown so camera never swings away!
+                        tracker_state = "LOCKED_STILL"
+                        state["is_searching"] = False
+                        target_lbl = f"Hand Gesture Mode ({state['finger_count']}F)"
                     else:
-                        # COMPLETE ROOM ROTATION SEARCH:
-                        # Nothing in frame -> smoothly rotate across room (15 deg <---> 165 deg) to find a person
-                        tracker_state = "SEARCHING"
-                        state["is_searching"] = True
-                        if now - last_search_tick >= 0.040:
-                            last_search_tick = now
-                            search_pan_angle += search_pan_dir * 0.8 # Smooth, calm 0.8 deg steps (zero motion blur)
-                            if search_pan_angle >= 165.0:
-                                search_pan_dir = -1.0
-                            elif search_pan_angle <= 15.0:
-                                search_pan_dir = 1.0
+                        time_since_target = now - last_target_seen_time
 
-                            smooth_pan_float = search_pan_angle
-                            target_angle = int(round(smooth_pan_float))
+                        if time_since_target < 1.0:
+                            # OUT-OF-FRAME EDGE TRACKING:
+                            # The person just walked out of frame! Smoothly turn in the direction they left!
+                            tracker_state = "EDGE_TRACK"
+                            chase_dir = last_exit_direction
+                            if state["invert_servo"]:
+                                chase_dir = -chase_dir
 
-                        target_lbl = f"Searching Room for Person ({int(search_pan_angle)}°)..."
+                            if now - last_search_tick >= 0.045:
+                                last_search_tick = now
+                                smooth_pan_float = max(10.0, min(170.0, smooth_pan_float + chase_dir * 1.0))
+                                target_angle = int(round(smooth_pan_float))
+
+                            target_lbl = f"Tracking Out-of-Frame ({'RIGHT' if last_exit_direction > 0 else 'LEFT'})..."
+                            
+
+                        else:
+                            # COMPLETE ROOM ROTATION SEARCH:
+                            # Nothing in frame -> smoothly rotate across room (15 deg <---> 165 deg) to find a person
+                            tracker_state = "SEARCHING"
+                            state["is_searching"] = True
+                            if now - last_search_tick >= 0.040:
+                                last_search_tick = now
+                                search_pan_angle += search_pan_dir * 0.8 # Smooth, calm 0.8 deg steps (zero motion blur)
+                                if search_pan_angle >= 165.0:
+                                    search_pan_dir = -1.0
+                                elif search_pan_angle <= 15.0:
+                                    search_pan_dir = 1.0
+
+                                smooth_pan_float = search_pan_angle
+                                target_angle = int(round(smooth_pan_float))
+
+                            target_lbl = f"Searching Room for Person ({int(search_pan_angle)}°)..."
                         
 
             elif mode == "ROOM_LOCK":
