@@ -183,22 +183,22 @@ void updateLed6() {
   }
 
   if (led6Mode == L6_SOLID) {
-    setLed6Pwm(180);
+    setLed6Pwm(200);
   }
   else if (led6Mode == L6_BLINK6) {
     // 2 fingers (even): continuous steady blink on Pin 5 & Pin 6 for 6s
-    setLed6Pwm((elapsed % 400UL) < 200UL ? 185 : 0);
+    setLed6Pwm((elapsed % 400UL) < 200UL ? 205 : 0);
   }
   else if (led6Mode == L6_FADE) {
     // 1 finger (odd): slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms) on Pin 6
     int pwm = 0;
     if (elapsed < 1500UL) {
-      pwm = (int)((elapsed * 200UL) / 1500UL);
+      pwm = (int)((elapsed * 225UL) / 1500UL);
     } else if (elapsed < 1800UL) {
-      pwm = 200;
+      pwm = 225;
     } else {
       unsigned long fadeOut = elapsed - 1800UL;
-      pwm = (fadeOut < 1500UL) ? (int)(200UL - (fadeOut * 200UL) / 1500UL) : 0;
+      pwm = (fadeOut < 1500UL) ? (int)(225UL - (fadeOut * 225UL) / 1500UL) : 0;
     }
     setLed6Pwm(pwm);
   }
@@ -206,7 +206,7 @@ void updateLed6() {
     // 4 fingers (even): formatted double-pulse blinks on Pin 5 & Pin 6 for 10s
     unsigned long slot = elapsed % 1000UL;
     bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
-    setLed6Pwm(on ? 185 : 0);
+    setLed6Pwm(on ? 205 : 0);
   }
 }
 
@@ -796,8 +796,8 @@ def ai_tracking_loop():
     # Offline Finger-Count Gesture Detector (OpenCV MediaPipe Palm + 21-Landmark ONNX)
     try:
         from hand_gesture.finger_counter import FingerGestureDetector
-        gesture_detector = FingerGestureDetector(palm_score=0.55, pose_conf=0.55)
-        print("[AI Engine] Finger Gesture Detector: READY (Offline 21-Landmark ONNX)")
+        gesture_detector = FingerGestureDetector(palm_score=0.42, pose_conf=0.42)
+        print(f"[AI Engine] Finger Gesture Detector: READY (Offline ONNX, OpenCV {cv2.__version__})")
     except Exception as e:
         gesture_detector = None
         print(f"[AI Engine] Finger Gesture Detector DISABLED: {e}")
@@ -816,8 +816,9 @@ def ai_tracking_loop():
     last_light_eval_time = 0.0
     presence_confirm_count = 0
 
-    # Finger Gesture -> Pin 6 LED Pattern State Machine
+    # Finger Gesture -> Pin 5+6 LED Pattern State Machine
     gesture_led_active = False
+    active_gesture_fingers = None
     gesture_led_off_time = 0.0
     gesture_cooldown_until = 0.0
     candidate_fingers = None
@@ -911,10 +912,10 @@ def ai_tracking_loop():
                         "conf": float(cnf)
                     })
 
-            # 2. Offline Finger Gesture Detection -> Pin 6 LED Custom Modes
-            # 1 finger = Fade in/out | 2 fingers = Blink 6s | 3 fingers = On 1s |
-            # 4 fingers = Formatted blinks 10s | Palm (5) = On 5s
-            if gesture_detector is not None and (frame_counter % 2 == 1):
+            # 2. Offline Finger Gesture Detection -> Pin 6 (odd/palm) or Pin 5+6 (even) LED Modes
+            # 1 finger = Fade in/out | 2 fingers = Blink 6s (both) | 3 fingers = On 1s |
+            # 4 fingers = Formatted blinks 10s (both) | Palm (5) = On 5s
+            if gesture_detector is not None:
                 detected_fingers, detected_label = gesture_detector.detect(frame)
                 if detected_fingers in FingerGestureDetector.GESTURE_MAP:
                     if detected_fingers == candidate_fingers:
@@ -930,29 +931,41 @@ def ai_tracking_loop():
             state["finger_count"] = int(detected_fingers or 0)
             state["gesture_name"] = detected_label
 
-            if gesture_led_active:
-                if now >= gesture_led_off_time:
-                    gesture_led_active = False
-                    gesture_cooldown_until = now + 0.7
-                    candidate_fingers = None
-                    candidate_streak = 0
-                    state["gesture_led_on"] = False
-                    state["gesture_led_remaining"] = 0.0
-                    state["gesture_pattern"] = "Ready (Show 1-5 Fingers)"
-                else:
-                    state["gesture_led_on"] = True
-                    state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
+            # Expire finished timer cleanly
+            if gesture_led_active and (now >= gesture_led_off_time):
+                gesture_led_active = False
+                active_gesture_fingers = None
+                gesture_cooldown_until = now + 0.5
+                candidate_fingers = None
+                candidate_streak = 0
+                state["gesture_led_on"] = False
+                state["gesture_led_remaining"] = 0.0
+                state["gesture_pattern"] = "Ready (Show 1-5 Fingers)"
+
+            # Trigger on new gesture (2 frames when idle, or 3 frames to switch to a different finger count)
+            should_trigger = (
+                candidate_fingers in FingerGestureDetector.GESTURE_MAP
+                and (
+                    (not gesture_led_active and now >= gesture_cooldown_until and candidate_streak >= 2)
+                    or (gesture_led_active and candidate_fingers != active_gesture_fingers and candidate_streak >= 3)
+                )
+            )
+
+            if should_trigger:
+                _, arduino_cmd, dur_s, desc = FingerGestureDetector.GESTURE_MAP[candidate_fingers]
+                gesture_led_active = True
+                active_gesture_fingers = candidate_fingers
+                gesture_led_off_time = now + dur_s
+                state["gesture_led_on"] = True
+                state["gesture_led_remaining"] = dur_s
+                state["gesture_pattern"] = desc
+                send_arduino(arduino_cmd)
+            elif gesture_led_active:
+                state["gesture_led_on"] = True
+                state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
             else:
                 state["gesture_led_on"] = False
                 state["gesture_led_remaining"] = 0.0
-                if (now >= gesture_cooldown_until) and (candidate_streak >= 3) and (candidate_fingers in FingerGestureDetector.GESTURE_MAP):
-                    _, arduino_cmd, dur_s, desc = FingerGestureDetector.GESTURE_MAP[candidate_fingers]
-                    gesture_led_active = True
-                    gesture_led_off_time = now + dur_s
-                    state["gesture_led_on"] = True
-                    state["gesture_led_remaining"] = dur_s
-                    state["gesture_pattern"] = desc
-                    send_arduino(arduino_cmd)
 
             detected_objects = []
 
