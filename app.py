@@ -124,12 +124,81 @@ int  currentAngle  = 90;
 int  targetAngle   = 90;
 bool lightState    = false;
 bool alarmState    = false;
-bool led6State     = false;
+
+// Pin 6 Hand-Gesture LED State Machine (non-blocking millis engine)
+enum Led6Mode {
+  L6_OFF     = 0,
+  L6_SOLID   = 1, // Solid ON (Palm=5s, 3-finger=1s)
+  L6_BLINK6  = 2, // Continuous blink for 6s (2-finger)
+  L6_FADE    = 3, // Slowly brighten then slowly off (1-finger)
+  L6_BLINK10 = 4  // Double-pulse blink format for 10s (4-finger)
+};
+Led6Mode      led6Mode      = L6_OFF;
 unsigned long led6StartTime = 0;
+unsigned long led6Duration  = 0;
+int           lastLed6Pwm   = -1;
 
 // Zero-allocation serial buffer
 char rxBuffer[36];
 byte rxIndex = 0;
+
+void setLed6Pwm(int pwm) {
+  pwm = constrain(pwm, 0, 255);
+  if (pwm != lastLed6Pwm) {
+    lastLed6Pwm = pwm;
+    analogWrite(PIN_FIRE_3V, pwm);
+  }
+}
+
+void startLed6Mode(Led6Mode mode, unsigned long durationMs, const __FlashStringHelper* ackMsg) {
+  led6Mode = mode;
+  led6StartTime = millis();
+  led6Duration = durationMs;
+  lastLed6Pwm = -1;
+  Serial.println(ackMsg);
+}
+
+void updateLed6() {
+  if (led6Mode == L6_OFF) {
+    if (!alarmState) setLed6Pwm(0);
+    return;
+  }
+
+  unsigned long elapsed = millis() - led6StartTime;
+  if (elapsed >= led6Duration) {
+    led6Mode = L6_OFF;
+    if (!alarmState) setLed6Pwm(0);
+    Serial.println(F("ACK:LED6=DONE"));
+    return;
+  }
+
+  if (led6Mode == L6_SOLID) {
+    setLed6Pwm(180);
+  }
+  else if (led6Mode == L6_BLINK6) {
+    // 2 fingers: continuous steady blink for 6s (200ms ON / 200ms OFF)
+    setLed6Pwm((elapsed % 400UL) < 200UL ? 185 : 0);
+  }
+  else if (led6Mode == L6_FADE) {
+    // 1 finger: slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms)
+    int pwm = 0;
+    if (elapsed < 1500UL) {
+      pwm = (int)((elapsed * 200UL) / 1500UL);
+    } else if (elapsed < 1800UL) {
+      pwm = 200;
+    } else {
+      unsigned long fadeOut = elapsed - 1800UL;
+      pwm = (fadeOut < 1500UL) ? (int)(200UL - (fadeOut * 200UL) / 1500UL) : 0;
+    }
+    setLed6Pwm(pwm);
+  }
+  else if (led6Mode == L6_BLINK10) {
+    // 4 fingers: formatted double-pulse blinks (blink-blink ... pause) for 10s
+    unsigned long slot = elapsed % 1000UL;
+    bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
+    setLed6Pwm(on ? 185 : 0);
+  }
+}
 
 void processCommand(char* cmd) {
   while (*cmd == ' ' || *cmd == '\t') cmd++;
@@ -163,27 +232,36 @@ void processCommand(char* cmd) {
     digitalWrite(PIN_RELAY, HIGH); // Active LOW relay open
     Serial.println(F("ACK:LIGHT=OFF"));
   }
-  else if (strcmp(cmd, "LED6_ON") == 0) {
-    led6State = true;
-    led6StartTime = millis();
-    analogWrite(PIN_FIRE_3V, 165);
-    Serial.println(F("ACK:LED6=ON"));
+  else if (strcmp(cmd, "LED6:FADE") == 0) {
+    startLed6Mode(L6_FADE, 3400UL, F("ACK:LED6=FADE"));
   }
-  else if (strcmp(cmd, "LED6_OFF") == 0) {
-    led6State = false;
-    analogWrite(PIN_FIRE_3V, 0);
+  else if (strcmp(cmd, "LED6:BLINK6") == 0) {
+    startLed6Mode(L6_BLINK6, 6000UL, F("ACK:LED6=BLINK6"));
+  }
+  else if (strcmp(cmd, "LED6:ON1") == 0) {
+    startLed6Mode(L6_SOLID, 1000UL, F("ACK:LED6=ON1"));
+  }
+  else if (strcmp(cmd, "LED6:BLINK10") == 0) {
+    startLed6Mode(L6_BLINK10, 10000UL, F("ACK:LED6=BLINK10"));
+  }
+  else if (strcmp(cmd, "LED6:ON5") == 0 || strcmp(cmd, "LED6_ON") == 0) {
+    startLed6Mode(L6_SOLID, 5000UL, F("ACK:LED6=ON5"));
+  }
+  else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED6:OFF") == 0) {
+    led6Mode = L6_OFF;
+    if (!alarmState) setLed6Pwm(0);
     Serial.println(F("ACK:LED6=OFF"));
   }
   else if (strcmp(cmd, "ALARM_ON") == 0 || strcmp(cmd, "BUZZER_ON") == 0) {
     alarmState = true;
     digitalWrite(PIN_ALARM, HIGH);
-    analogWrite(PIN_FIRE_3V, 165);
+    setLed6Pwm(180);
     Serial.println(F("ACK:ALARM=ON"));
   }
   else if (strcmp(cmd, "ALARM_OFF") == 0 || strcmp(cmd, "BUZZER_OFF") == 0) {
     alarmState = false;
     digitalWrite(PIN_ALARM, LOW);
-    if (!led6State) analogWrite(PIN_FIRE_3V, 0);
+    if (led6Mode == L6_OFF) setLed6Pwm(0);
     Serial.println(F("ACK:ALARM=OFF"));
   }
   else if (strcmp(cmd, "CENTER") == 0) {
@@ -204,17 +282,17 @@ void processCommand(char* cmd) {
     Serial.print(lightState ? 1 : 0);
     Serial.print(F(",ALARM="));
     Serial.print(alarmState ? 1 : 0);
-    Serial.print(F(",LED6="));
-    Serial.println(led6State ? 1 : 0);
+    Serial.print(F(",LED6_MODE="));
+    Serial.println((int)led6Mode);
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
     alarmState = false;
-    led6State = false;
+    led6Mode = L6_OFF;
     digitalWrite(PIN_LED, LOW);
     digitalWrite(PIN_RELAY, HIGH);
     digitalWrite(PIN_ALARM, LOW);
-    analogWrite(PIN_FIRE_3V, 0);
+    setLed6Pwm(0);
     targetAngle = 90;
     currentAngle = 90;
     panServo.write(90);
@@ -233,7 +311,7 @@ void setup() {
   digitalWrite(PIN_LED, LOW);
   digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
   digitalWrite(PIN_ALARM, LOW);
-  analogWrite(PIN_FIRE_3V, 0);
+  setLed6Pwm(0);
 
   panServo.write(90);
   panServo.attach(PIN_SERVO, 544, 2400);
@@ -260,14 +338,8 @@ void loop() {
     }
   }
 
-  // Hardware safety failsafe: guarantee Pin 6 Gesture LED auto-offs if serial drops
-  if (led6State && (millis() - led6StartTime >= 5500UL)) {
-    led6State = false;
-    if (!alarmState) {
-      analogWrite(PIN_FIRE_3V, 0);
-    }
-    Serial.println(F("ACK:LED6=OFF"));
-  }
+  // Non-blocking Pin 6 Gesture LED animation runner
+  updateLed6();
 }
 """
 
@@ -394,8 +466,11 @@ state = {
     "led_mode": "AUTO",         # "AUTO", "ON", "OFF"
     "led_on": False,
 
-    # Pin 6 Hand-Gesture LED (lights 5s when finger/palm/hand gesture shown)
+    # Pin 6 Finger-Gesture LED Patterns (1=Fade, 2=Blink6s, 3=On1s, 4=Pattern10s, Palm/5=On5s)
     "hand_detected": False,
+    "finger_count": 0,
+    "gesture_name": "NONE",
+    "gesture_pattern": "Ready (Show 1-5 Fingers)",
     "gesture_led_on": False,
     "gesture_led_remaining": 0.0,
     
@@ -700,31 +775,37 @@ def ai_tracking_loop():
     model_path = os.path.join(base_dir, "yolo11n.pt")
     model = YOLO(model_path)
 
-    # Offline Hand / Finger / Palm Gesture Detector (YOLO hand model)
-    hand_model_path = os.path.join(base_dir, "hand_yolov8n.pt")
-    hand_model = YOLO(hand_model_path) if os.path.exists(hand_model_path) else None
-    print(f"[AI Engine] Hand/Gesture Detector: {'READY (Offline)' if hand_model else 'DISABLED (model missing)'}")
-    
+    # Offline Finger-Count Gesture Detector (OpenCV MediaPipe Palm + 21-Landmark ONNX)
+    try:
+        from hand_gesture.finger_counter import FingerGestureDetector
+        gesture_detector = FingerGestureDetector(palm_score=0.55, pose_conf=0.55)
+        print("[AI Engine] Finger Gesture Detector: READY (Offline 21-Landmark ONNX)")
+    except Exception as e:
+        gesture_detector = None
+        print(f"[AI Engine] Finger Gesture Detector DISABLED: {e}")
+
     entry_times = {}
     last_positions = {}
     idle_timers = {}
     status_tracker = {}
     last_seen_times = {}
     object_entry_times = {}
-    
+
     last_serial_time = 0.0
     last_snapshot_time = 0.0
-    
+
     # Debounced Lighting and Search State Variables
     last_light_eval_time = 0.0
     presence_confirm_count = 0
 
-    # Hand Gesture -> Pin 6 LED 5-Second Pulse Timer
+    # Finger Gesture -> Pin 6 LED Pattern State Machine
     gesture_led_active = False
     gesture_led_off_time = 0.0
     gesture_cooldown_until = 0.0
-    hand_confirm_count = 0
-    hand_detected_now = False
+    candidate_fingers = None
+    candidate_streak = 0
+    detected_fingers = None
+    detected_label = "NONE"
     
     # Real Camera Tracker Control Engine (Deadband Auto-Centering + Hold)
     is_actively_recentering = False
@@ -812,47 +893,48 @@ def ai_tracking_loop():
                         "conf": float(cnf)
                     })
 
-            # 2. Offline Hand / Finger / Palm Gesture Detection -> Pin 6 LED (5s ON, then OFF)
-            if hand_model is not None and (frame_counter % 2 == 1):
-                hand_res = hand_model.predict(
-                    frame,
-                    imgsz=320,
-                    conf=0.38,
-                    device=INFER_DEVICE,
-                    verbose=False,
-                )
-                hand_detected_now = bool(
-                    len(hand_res) > 0
-                    and hand_res[0].boxes is not None
-                    and len(hand_res[0].boxes) > 0
-                )
-                if hand_detected_now:
-                    hand_confirm_count = min(5, hand_confirm_count + 1)
+            # 2. Offline Finger Gesture Detection -> Pin 6 LED Custom Modes
+            # 1 finger = Fade in/out | 2 fingers = Blink 6s | 3 fingers = On 1s |
+            # 4 fingers = Formatted blinks 10s | Palm (5) = On 5s
+            if gesture_detector is not None and (frame_counter % 2 == 1):
+                detected_fingers, detected_label = gesture_detector.detect(frame)
+                if detected_fingers in FingerGestureDetector.GESTURE_MAP:
+                    if detected_fingers == candidate_fingers:
+                        candidate_streak = min(10, candidate_streak + 1)
+                    else:
+                        candidate_fingers = detected_fingers
+                        candidate_streak = 1
                 else:
-                    hand_confirm_count = 0
+                    candidate_fingers = None
+                    candidate_streak = 0
 
-            state["hand_detected"] = hand_detected_now
+            state["hand_detected"] = detected_fingers is not None
+            state["finger_count"] = int(detected_fingers or 0)
+            state["gesture_name"] = detected_label
 
             if gesture_led_active:
                 if now >= gesture_led_off_time:
                     gesture_led_active = False
-                    gesture_cooldown_until = now + 0.8
-                    hand_confirm_count = 0
+                    gesture_cooldown_until = now + 0.7
+                    candidate_fingers = None
+                    candidate_streak = 0
                     state["gesture_led_on"] = False
                     state["gesture_led_remaining"] = 0.0
-                    send_arduino("LED6_OFF")
+                    state["gesture_pattern"] = "Ready (Show 1-5 Fingers)"
                 else:
                     state["gesture_led_on"] = True
                     state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
             else:
                 state["gesture_led_on"] = False
                 state["gesture_led_remaining"] = 0.0
-                if (now >= gesture_cooldown_until) and (hand_confirm_count >= 2):
+                if (now >= gesture_cooldown_until) and (candidate_streak >= 3) and (candidate_fingers in FingerGestureDetector.GESTURE_MAP):
+                    _, arduino_cmd, dur_s, desc = FingerGestureDetector.GESTURE_MAP[candidate_fingers]
                     gesture_led_active = True
-                    gesture_led_off_time = now + 5.0
+                    gesture_led_off_time = now + dur_s
                     state["gesture_led_on"] = True
-                    state["gesture_led_remaining"] = 5.0
-                    send_arduino("LED6_ON")
+                    state["gesture_led_remaining"] = dur_s
+                    state["gesture_pattern"] = desc
+                    send_arduino(arduino_cmd)
 
             detected_objects = []
 
@@ -1620,11 +1702,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
           const gestBadge = document.getElementById('badgeGestureLed');
           if (gestBadge) {
             if (d.gesture_led_on) {
-              gestBadge.innerText = 'PIN 6 LED (HAND): ON (' + (d.gesture_led_remaining || 0).toFixed(1) + 's)';
+              gestBadge.innerText = 'PIN 6 LED [' + (d.gesture_pattern || d.gesture_name) + '] ' + (d.gesture_led_remaining || 0).toFixed(1) + 's';
               gestBadge.className = 'badge ok';
+            } else if (d.finger_count > 0) {
+              gestBadge.innerText = 'FINGERS: ' + d.finger_count + ' (' + d.gesture_name + ')';
+              gestBadge.className = 'badge cyan';
             } else {
-              gestBadge.innerText = d.hand_detected ? 'PIN 6 LED: TRIGGERING...' : 'PIN 6 LED: READY';
-              gestBadge.className = d.hand_detected ? 'badge cyan' : 'badge';
+              gestBadge.innerText = 'PIN 6 LED: READY (1-5 FINGERS)';
+              gestBadge.className = 'badge';
             }
           }
 
