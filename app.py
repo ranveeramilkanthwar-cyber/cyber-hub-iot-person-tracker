@@ -274,6 +274,7 @@ def find_best_usb_camera():
     Scans Windows DirectShow device names using FilterGraph.
     Returns: (index, friendly_name)
     - Automatically discovers the physical external USB camera ('HD camera', 'usb', 'webcam', 'uvc').
+    - Strictly filters out virtual/phone cameras ('moto', 'virtual', 'smart connect', etc.).
     - If unplugged, falls back to the integrated laptop webcam ('Integrated Camera').
     """
     try:
@@ -286,17 +287,24 @@ def find_best_usb_camera():
         from pygrabber.dshow_graph import FilterGraph
         devices = FilterGraph().get_input_devices()
         
+        EXCLUDED = [
+            "virtual", "smart connect", "moto", "droidcam", "iriun", 
+            "obs", "epoccam", "scrcpy", "phone", "ip webcam", "camo", "vysor",
+            "manycam", "snap camera", "splitcam", "xsplit", "unity"
+        ]
+        USB_KEYS = ["hd camera", "usb", "webcam", "uvc", "external"]
+        
         # Priority 1: Match physical USB Camera by exact hardware name
         for idx, name in enumerate(devices):
             lname = name.lower()
-            if any(k in lname for k in ["hd camera", "usb", "webcam", "uvc", "external"]):
-                if "integrated" not in lname and "smart connect" not in lname:
+            if any(k in lname for k in USB_KEYS):
+                if not any(ex in lname for ex in EXCLUDED) and "integrated" not in lname:
                     return idx, name.strip()
                     
         # Priority 2: Any device that is NOT virtual and NOT integrated
         for idx, name in enumerate(devices):
             lname = name.lower()
-            if "integrated" not in lname and "smart connect" not in lname and "virtual" not in lname:
+            if not any(ex in lname for ex in EXCLUDED) and "integrated" not in lname:
                 return idx, name.strip()
 
         # Priority 3: Fallback to integrated camera (Index 0)
@@ -309,7 +317,7 @@ def find_best_usb_camera():
     except Exception as e:
         print(f"[Device Manager Warning] Error enumerating DirectShow devices: {e}")
         
-    return 2, "HD camera"
+    return 1, "HD camera"
 
 INITIAL_CAMERA_IDX, INITIAL_CAMERA_NAME = find_best_usb_camera()
 print(f"[Camera Hardware Manager] Selected Primary Camera: Index {INITIAL_CAMERA_IDX} ('{INITIAL_CAMERA_NAME}')")
@@ -497,12 +505,11 @@ new_frame_event = threading.Event()
 
 def open_camera(idx: int):
     """
-    Robust multi-backend camera opener.
-    Tries MSMF (native Windows 10/11), DSHOW (DirectShow), and ANY.
-    Validates by opening AND reading a test frame to ensure true video capture.
+    DirectShow (CAP_DSHOW) primary camera opener.
+    DirectShow guarantees exact index alignment with DirectShow FilterGraph device enumeration,
+    preventing Windows Media Foundation (MSMF) index reordering / virtual camera mix-ups.
     """
     backends = [
-        (cv2.CAP_MSMF, "MSMF"),
         (cv2.CAP_DSHOW, "DSHOW"),
         (cv2.CAP_ANY, "ANY")
     ]
@@ -523,7 +530,7 @@ def open_camera(idx: int):
                         pass
                 ret, test_frame = cap.read()
                 if ret and test_frame is not None and test_frame.size > 0:
-                    print(f"[Camera Engine] Successfully opened Index {idx} using {bname} backend ({test_frame.shape[1]}x{test_frame.shape[0]})")
+                    print(f"[Camera Engine] Successfully locked USB Camera Index {idx} using {bname} backend ({test_frame.shape[1]}x{test_frame.shape[0]})")
                     return cap
                 cap.release()
         except Exception:
@@ -554,9 +561,11 @@ def camera_reader_loop():
                 best_idx, best_name = find_best_usb_camera()
                 is_usb = any(k in best_name.lower() for k in ["hd camera", "usb", "webcam", "uvc", "external"])
                 
-                # If USB camera is plugged in and we are NOT on it (e.g. on laptop cam index 0 or index changed):
-                if is_usb and (current_idx != best_idx):
-                    print(f"[Watchdog] USB Camera ('{best_name}') detected at Index {best_idx}! Auto-switching from Index {current_idx}...")
+                # If physical USB camera is detected and we are NOT on it:
+                if is_usb and (current_idx != best_idx or state["camera_idx"] != best_idx):
+                    print(f"[Watchdog] Physical USB Camera ('{best_name}') confirmed at Index {best_idx}! Auto-locking onto USB camera...")
+                    state["camera_idx"] = best_idx
+                    state["camera_name"] = best_name
                     auto_detect_requested = True
                     camera_switching = True
 
@@ -571,7 +580,7 @@ def camera_reader_loop():
                     except Exception:
                         pass
                     cap = None
-                    time.sleep(0.25)
+                    time.sleep(0.3)
 
                 if auto_detect_requested:
                     auto_detect_requested = False
@@ -1310,10 +1319,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         <div class="panel-hdr">
           <div class="panel-title"><span>&#9673;</span> Live Computer Vision HUD Stream</div>
           <div class="btn-group" style="margin-top:0;">
-            <button id="btnCamAuto" onclick="sendCtrl({auto_detect_camera: true})" style="border-color:var(--cyan); color:var(--cyan);">&#9889; Auto USB (Recommended)</button>
-            <button id="btnCam2" onclick="sendCtrl({camera_idx: 2})">&#127916; HD USB Camera (Index 2)</button>
+            <button id="btnCamUsb" onclick="sendCtrl({force_usb_camera: true})" style="border-color:var(--cyan); color:var(--cyan); font-weight:700;">&#127916; Always USB Camera (Active)</button>
             <button id="btnCam0" onclick="sendCtrl({camera_idx: 0})">&#128187; Laptop Webcam (Index 0)</button>
-            <button id="btnCam1" onclick="sendCtrl({camera_idx: 1})">&#128241; Smart Connect (Index 1)</button>
           </div>
         </div>
         
@@ -1563,13 +1570,14 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             document.getElementById('btnPrefPerson').className = 'active';
           }
 
-          if (document.getElementById('btnCamAuto')) {
+          if (document.getElementById('btnCamUsb')) {
             const isUsbActive = d.camera_name && (d.camera_name.toLowerCase().includes('hd') || d.camera_name.toLowerCase().includes('usb'));
-            document.getElementById('btnCamAuto').className = isUsbActive ? 'active' : '';
+            document.getElementById('btnCamUsb').className = isUsbActive ? 'active' : '';
+            document.getElementById('btnCamUsb').innerHTML = '&#127916; ' + (isUsbActive ? 'USB Camera: ' + d.camera_name : 'Switch to USB Camera');
           }
-          document.getElementById('btnCam0').className = (d.camera_idx === 0) ? 'active' : '';
-          document.getElementById('btnCam1').className = (d.camera_idx === 1) ? 'active' : '';
-          document.getElementById('btnCam2').className = (d.camera_idx === 2) ? 'active' : '';
+          if (document.getElementById('btnCam0')) {
+            document.getElementById('btnCam0').className = (d.camera_idx === 0) ? 'active' : '';
+          }
 
           document.getElementById('btnLedAuto').className = (d.led_mode === 'AUTO') ? 'active' : '';
           document.getElementById('btnLedOn').className = (d.led_mode === 'ON') ? 'active' : '';
@@ -1698,16 +1706,19 @@ def api_control():
             state["led_on"] = False
             send_arduino("LIGHT_OFF")
         
-    if data.get("auto_detect_camera"):
+    if data.get("auto_detect_camera") or data.get("force_usb_camera"):
         global auto_detect_requested, camera_switching
+        usb_idx, usb_name = find_best_usb_camera()
+        state["camera_idx"] = usb_idx
+        state["camera_name"] = usb_name
         auto_detect_requested = True
         camera_switching = True
-        return jsonify({"success": True})
+        return jsonify({"success": True, "camera_idx": usb_idx, "camera_name": usb_name})
 
     if "camera_idx" in data and int(data["camera_idx"]) != state["camera_idx"]:
         new_idx = int(data["camera_idx"])
         state["camera_idx"] = new_idx
-        state["camera_name"] = "External USB Camera" if new_idx >= 1 else "Integrated Laptop Webcam"
+        state["camera_name"] = "Integrated Laptop Webcam" if new_idx == 0 else f"Camera Index {new_idx}"
         camera_switching = True
         
     return jsonify({"success": True})
@@ -1768,13 +1779,32 @@ def snapshot_auto_cleaner_loop():
             pass
         time.sleep(5.0)
 
+def pick_available_port(default_port=5000):
+    import socket
+    for p in [default_port, 5001, 5002]:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(('127.0.0.1', p))
+            s.close()
+            return p
+        except OSError:
+            continue
+    return default_port
+
 # ---------------------------------------------------------------------------
 # 10. MAIN ENTRY POINT & SYSTEM LAUNCHER
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    active_port = pick_available_port(5000)
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "active_port.txt"), "w") as f:
+            f.write(str(active_port))
+    except Exception:
+        pass
+
     print("=" * 70)
     print(" CYBER-HUB // AI PEOPLE & OBJECT TRACKER & SMART ROOM IOT")
-    print(f" Live Web HUD    : http://127.0.0.1:5000")
+    print(f" Live Web HUD    : http://127.0.0.1:{active_port}")
     print(f" Vision Engine   : {DEVICE_LABEL}")
     print(f" Microcontroller : {state['com_port']} @ {state['baud_rate']} baud")
     print("=" * 70)
@@ -1790,4 +1820,4 @@ if __name__ == "__main__":
     threading.Thread(target=snapshot_auto_cleaner_loop, daemon=True).start()
 
     # Launch Flask Zero-Lag Server
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    app.run(host="127.0.0.1", port=active_port, debug=False, threaded=True)
