@@ -1,0 +1,35 @@
+@echo off
+title CYBER-HUB // AI Person Tracker & Counter
+cd /d "%~dp0"
+
+echo ======================================================================
+echo   CYBER-HUB // AI PERSON TRACKER & ROOM IOT [100%% OFFLINE]
+echo ======================================================================
+echo.
+
+:: Check if server is already running on port 5000
+netstat -ano | findstr :5000 >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    echo [*] Cyber-Hub is ALREADY running in the background!
+) else (
+    echo [*] Starting Cyber-Hub AI Engine in background...
+    start /b "" python app.py > "%TEMP%\cyberhub_run.log" 2>&1
+    timeout /t 3 /nobreak >nul
+)
+
+echo.
+echo ======================================================================
+echo   [+] LOCALHOST DASHBOARD LINK:
+echo       http://127.0.0.1:5000
+echo.
+echo   [+] Hardware Auto-Detect:
+echo       - USB HD Camera on SG90 Servo (Active)
+echo       - Arduino Uno Auto-Detect on COM port (Active)
+echo   [+] Completely Offline (Zero internet required)
+echo ======================================================================
+echo.
+
+:: Automatically open default web browser
+start http://127.0.0.1:5000
+
+exit /b 0
