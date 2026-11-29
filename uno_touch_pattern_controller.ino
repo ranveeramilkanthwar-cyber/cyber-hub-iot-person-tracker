@@ -33,6 +33,7 @@ const unsigned long TAP_MAX_MS       = 800;
 const unsigned long LOCK_WINDOW_MS   = 1200;
 const unsigned long RESET_HOLD_MS    = 1500;
 const unsigned long TAP_FLASH_MS     = 50;
+const unsigned long PATTERN_MAX_MS   = 6000; // Maximum LED runtime per pattern (6s cap)
 
 // Input & Debounce State
 int           lastRawTouch       = LOW;
@@ -149,6 +150,12 @@ void updateLedPattern(unsigned long now) {
   }
 
   unsigned long elapsed = now - patternStartTime;
+  if (elapsed >= PATTERN_MAX_MS) {
+    activeNumber = 0;
+    writeLeds(0, 0);
+    Serial.println("PATTERN COMPLETE (6s MAX) - ALL LEDS OFF");
+    return;
+  }
 
   switch (activeNumber) {
     case 1:
