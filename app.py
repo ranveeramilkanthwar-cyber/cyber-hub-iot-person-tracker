@@ -23,8 +23,17 @@ import json
 import subprocess
 import threading
 import datetime
+import warnings
 from collections import deque
 import webbrowser
+
+# ---------------------------------------------------------------------------
+# 0. CLEAN LOGGING & HARDWARE WARNING SUPPRESSION
+# ---------------------------------------------------------------------------
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", module="torch")
+os.environ["OPENCV_LOG_LEVEL"] = "OFF"
+os.environ["OPENCV_VIDEOIO_DEBUG"] = "0"
 
 # ---------------------------------------------------------------------------
 # 1. AUTO-DEPENDENCY VERIFICATION
@@ -52,6 +61,11 @@ def ensure_dependencies():
 ensure_dependencies()
 
 import cv2
+try:
+    import cv2.utils.logging as cv_log
+    cv_log.setLogLevel(cv_log.LOG_LEVEL_ERROR)
+except Exception:
+    pass
 import numpy as np
 import serial
 import serial.tools.list_ports
@@ -431,25 +445,43 @@ raw_frame_id = 0
 new_frame_event = threading.Event()
 
 def open_camera(idx: int):
-    cap = None
-    try:
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-    except Exception as e:
-        print(f"[Camera Warning] Failed to open index {idx} with DSHOW: {e}")
+    """
+    Robust multi-backend camera opener.
+    Tries MSMF (native Windows 10/11), DSHOW (DirectShow), and ANY.
+    Validates by opening AND reading a test frame to ensure true video capture.
+    """
+    backends = [
+        (cv2.CAP_MSMF, "MSMF"),
+        (cv2.CAP_DSHOW, "DSHOW"),
+        (cv2.CAP_ANY, "ANY")
+    ]
+    for backend, bname in backends:
         cap = None
-
-    if cap is not None and cap.isOpened():
-        for prop, val in [
-            (cv2.CAP_PROP_FRAME_WIDTH, 640),
-            (cv2.CAP_PROP_FRAME_HEIGHT, 480),
-            (cv2.CAP_PROP_FPS, 30),
-            (cv2.CAP_PROP_BUFFERSIZE, 1)
-        ]:
-            try:
-                cap.set(prop, val)
-            except Exception:
-                pass
-    return cap
+        try:
+            cap = cv2.VideoCapture(idx, backend)
+            if cap is not None and cap.isOpened():
+                for prop, val in [
+                    (cv2.CAP_PROP_FRAME_WIDTH, 640),
+                    (cv2.CAP_PROP_FRAME_HEIGHT, 480),
+                    (cv2.CAP_PROP_FPS, 30),
+                    (cv2.CAP_PROP_BUFFERSIZE, 1)
+                ]:
+                    try:
+                        cap.set(prop, val)
+                    except Exception:
+                        pass
+                ret, test_frame = cap.read()
+                if ret and test_frame is not None and test_frame.size > 0:
+                    print(f"[Camera Engine] Successfully opened Index {idx} using {bname} backend ({test_frame.shape[1]}x{test_frame.shape[0]})")
+                    return cap
+                cap.release()
+        except Exception:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+    return None
 
 def camera_reader_loop():
     global latest_raw_frame, camera_switching, auto_detect_requested, raw_frame_id
@@ -481,7 +513,7 @@ def camera_reader_loop():
             if auto_detect_requested or camera_switching or (state["camera_idx"] != current_idx):
                 camera_switching = False
                 
-                # Cleanly release current capture and allow DirectShow filter graph to settle
+                # Cleanly release current capture and allow driver filter graph to settle
                 if cap is not None:
                     try:
                         cap.release()
@@ -502,10 +534,22 @@ def camera_reader_loop():
                 print(f"[Camera Reader] Connecting to Index {current_idx} ('{current_name}')...")
                 cap = open_camera(current_idx)
                 consecutive_errors = 0
+                if cap is None or not cap.isOpened():
+                    time.sleep(1.0)
                 continue
 
             if cap is None or not cap.isOpened():
-                time.sleep(0.3)
+                consecutive_errors += 1
+                if consecutive_errors >= 3 and current_idx != 0:
+                    print(f"[Watchdog] Index {current_idx} ('{current_name}') could not be opened. Falling back to Integrated Camera (Index 0)...")
+                    current_idx = 0
+                    current_name = "Integrated Camera"
+                    state["camera_idx"] = 0
+                    state["camera_name"] = "Integrated Camera"
+                    cap = open_camera(0)
+                    consecutive_errors = 0
+                    continue
+                time.sleep(1.0)
                 auto_detect_requested = True
                 camera_switching = True
                 continue
