@@ -38,24 +38,36 @@ def count_extended_fingers(lm21: np.ndarray) -> int:
     if palm_size < 18.0:
         return 0
 
-    count = 0
-
     # Four main fingers: Index(5,6,8), Middle(9,10,12), Ring(13,14,16), Pinky(17,18,20)
+    main_count = 0
     for mcp, pip, tip in ((5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)):
-        tip_far = _dist(wrist, lm21[tip]) > _dist(wrist, lm21[pip]) * 1.10
-        tip_above_mcp = _dist(wrist, lm21[tip]) > _dist(wrist, lm21[mcp]) * 1.28
-        straight = _joint_angle_deg(lm21[mcp], lm21[pip], lm21[tip]) < 62.0
+        tip_far = _dist(wrist, lm21[tip]) > _dist(wrist, lm21[pip]) * 1.08
+        tip_above_mcp = _dist(wrist, lm21[tip]) > _dist(wrist, lm21[mcp]) * 1.24
+        straight = _joint_angle_deg(lm21[mcp], lm21[pip], lm21[tip]) < 65.0
         if tip_far and tip_above_mcp and straight:
-            count += 1
+            main_count += 1
 
-    # Thumb: compare tip (4) vs MCP (2) distance to pinky base (17) & index base (5)
-    thumb_out = _dist(lm21[4], lm21[17]) > _dist(lm21[2], lm21[17]) * 1.24
-    thumb_apart = _dist(lm21[4], lm21[5]) > palm_size * 0.44
-    thumb_straight = _joint_angle_deg(lm21[1], lm21[2], lm21[4]) < 48.0
-    if thumb_out and thumb_apart and thumb_straight:
-        count += 1
+    # Thumb check: distinguish tucked-thumb (4 fingers) from open-palm (5) without
+    # false-triggering on a casually relaxed thumb during 1/2/3 finger signs.
+    t_out = _dist(lm21[4], lm21[17]) / max(1e-4, _dist(lm21[2], lm21[17]))
+    t_apt = _dist(lm21[4], lm21[5]) / palm_size
+    t_pal = _dist(lm21[4], lm21[9]) / palm_size
+    t_ang = _joint_angle_deg(lm21[1], lm21[2], lm21[4])
 
-    return count
+    if main_count == 4:
+        # Open palm (even vertical flat stop palm) vs 4-fingers (thumb tucked across palm)
+        thumb_open = (t_out >= 0.84) and (t_apt >= 0.20) and (t_pal >= 0.37) and (t_ang < 48.0)
+    else:
+        # Strict check when 0..3 main fingers are up so a relaxed thumb isn't miscounted
+        thumb_open = (
+            (t_out > 1.32)
+            and (t_apt > 0.52)
+            and (t_pal > 0.70)
+            and (t_ang < 32.0)
+            and (_dist(wrist, lm21[4]) > _dist(wrist, lm21[2]) * 1.15)
+        )
+
+    return main_count + (1 if thumb_open else 0)
 
 
 class FingerGestureDetector:
@@ -69,7 +81,7 @@ class FingerGestureDetector:
         5: ("PALM",      "LED6:ON5",     5.0, "Palm [Pin 6]: On 5s"),
     }
 
-    def __init__(self, palm_score=0.55, pose_conf=0.55):
+    def __init__(self, palm_score=0.42, pose_conf=0.42):
         palm_onnx = os.path.join(_DIR, "palm_detection_mediapipe_2023feb.onnx")
         pose_onnx = os.path.join(_DIR, "handpose_estimation_mediapipe_2023feb.onnx")
         if not (os.path.exists(palm_onnx) and os.path.exists(pose_onnx)):
