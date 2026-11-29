@@ -27,8 +27,8 @@ const int PIN_LED2  = 6;   // Secondary LED (Even ONLY)
 const int LED_MAX = 160;
 
 // Timing constants (all milliseconds)
-const unsigned long DEBOUNCE_MS      = 20;
-const unsigned long TAP_MIN_MS       = 40;
+const unsigned long DEBOUNCE_MS      = 15;
+const unsigned long TAP_MIN_MS       = 20;
 const unsigned long TAP_MAX_MS       = 800;
 const unsigned long LOCK_WINDOW_MS   = 1200;
 const unsigned long RESET_HOLD_MS    = 1500;
