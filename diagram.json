@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "author": "Cyber-Hub IoT",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-arduino-uno",
+      "id": "uno",
+      "top": 40,
+      "left": 20,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "touch_ttp223",
+      "top": -40,
+      "left": 210,
+      "attrs": {
+        "color": "red",
+        "label": "TTP223 Touch (SIG->D2)"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_pulldown",
+      "top": -10,
+      "left": 140,
+      "attrs": {
+        "value": "10000"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led1",
+      "top": -60,
+      "left": 100,
+      "attrs": {
+        "color": "red",
+        "label": "LED1 Pin 5 (Odd+Even)"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led2",
+      "top": -60,
+      "left": 45,
+      "attrs": {
+        "color": "cyan",
+        "label": "LED2 Pin 6 (Even Only)"
+      }
+    }
+  ],
+  "connections": [
+    [ "touch_ttp223:1.l", "uno:5V", "red", [ "v80", "h-60" ] ],
+    [ "touch_ttp223:2.l", "uno:2", "green", [ "h-10", "v60" ] ],
+    [ "r_pulldown:1", "uno:2", "green", [ "v0" ] ],
+    [ "r_pulldown:2", "uno:GND.1", "black", [ "h0" ] ],
+    [ "led1:A", "uno:5", "orange", [ "v20" ] ],
+    [ "led1:C", "uno:GND.2", "black", [ "v35" ] ],
+    [ "led2:A", "uno:6", "blue", [ "v25" ] ],
+    [ "led2:C", "uno:GND.3", "black", [ "v40" ] ]
+  ],
+  "dependencies": {}
+}
