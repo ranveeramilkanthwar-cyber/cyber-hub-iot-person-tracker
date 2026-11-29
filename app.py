@@ -103,7 +103,8 @@ ARDUINO_SKETCH = r"""/*
     - Pin D13: Built-in Room Occupancy LED
     - Pin D8 : 5V Load Relay Module (Active LOW: LOW = ON, HIGH = OFF)
     - Pin D7 : 5V Digital Output / Buzzer
-    - Pin D6 : 3.0V Safe PWM Hand-Gesture LED Output (direct LED + GND)
+    - Pin D6 : 3.0V Safe PWM Finger-Gesture LED #1 (Odd & Even gestures)
+    - Pin D5 : 3.0V Safe PWM Finger-Gesture LED #2 (Even gestures: 2 & 4 fingers)
     - Serial : COM4 @ 9600 baud (Zero-allocation non-blocking parser)
   =============================================================================
 */
@@ -116,7 +117,8 @@ const int PIN_SERVO    = 9;
 const int PIN_LED      = 13; // Occupancy LED
 const int PIN_RELAY    = 8;  // 5V Load Relay (Active LOW)
 const int PIN_ALARM    = 7;  // 5V Buzzer / Digital Output
-const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Gesture LED (Pin 6 + GND)
+const int PIN_FIRE_3V  = 6;  // 3.0V Safe PWM Gesture LED 1 (Pin 6 + GND)
+const int PIN_LED5_3V  = 5;  // 3.0V Safe PWM Gesture LED 2 (Pin 5 + GND)
 
 // State Variables
 bool autoMode      = true;
@@ -125,15 +127,16 @@ int  targetAngle   = 90;
 bool lightState    = false;
 bool alarmState    = false;
 
-// Pin 6 Hand-Gesture LED State Machine (non-blocking millis engine)
+// Pin 6 & Pin 5 Finger-Gesture LED State Machine (non-blocking millis engine)
 enum Led6Mode {
   L6_OFF     = 0,
   L6_SOLID   = 1, // Solid ON (Palm=5s, 3-finger=1s)
-  L6_BLINK6  = 2, // Continuous blink for 6s (2-finger)
-  L6_FADE    = 3, // Slowly brighten then slowly off (1-finger)
-  L6_BLINK10 = 4  // Double-pulse blink format for 10s (4-finger)
+  L6_BLINK6  = 2, // Continuous blink for 6s (2-finger -> BOTH Pin 5 & Pin 6)
+  L6_FADE    = 3, // Slowly brighten then slowly off (1-finger -> Pin 6 only)
+  L6_BLINK10 = 4  // Double-pulse blink format for 10s (4-finger -> BOTH Pin 5 & Pin 6)
 };
 Led6Mode      led6Mode      = L6_OFF;
+bool          ledDual       = false; // false = Pin 6 only (odd/palm), true = Pin 5 & Pin 6 (even)
 unsigned long led6StartTime = 0;
 unsigned long led6Duration  = 0;
 int           lastLed6Pwm   = -1;
@@ -147,11 +150,16 @@ void setLed6Pwm(int pwm) {
   if (pwm != lastLed6Pwm) {
     lastLed6Pwm = pwm;
     analogWrite(PIN_FIRE_3V, pwm);
+    analogWrite(PIN_LED5_3V, ledDual ? pwm : 0);
   }
 }
 
-void startLed6Mode(Led6Mode mode, unsigned long durationMs, const __FlashStringHelper* ackMsg) {
+void startLed6Mode(Led6Mode mode, unsigned long durationMs, bool dual, const __FlashStringHelper* ackMsg) {
   led6Mode = mode;
+  ledDual = dual;
+  if (!dual) {
+    analogWrite(PIN_LED5_3V, 0);
+  }
   led6StartTime = millis();
   led6Duration = durationMs;
   lastLed6Pwm = -1;
@@ -167,6 +175,8 @@ void updateLed6() {
   unsigned long elapsed = millis() - led6StartTime;
   if (elapsed >= led6Duration) {
     led6Mode = L6_OFF;
+    ledDual = false;
+    analogWrite(PIN_LED5_3V, 0);
     if (!alarmState) setLed6Pwm(0);
     Serial.println(F("ACK:LED6=DONE"));
     return;
@@ -176,11 +186,11 @@ void updateLed6() {
     setLed6Pwm(180);
   }
   else if (led6Mode == L6_BLINK6) {
-    // 2 fingers: continuous steady blink for 6s (200ms ON / 200ms OFF)
+    // 2 fingers (even): continuous steady blink on Pin 5 & Pin 6 for 6s
     setLed6Pwm((elapsed % 400UL) < 200UL ? 185 : 0);
   }
   else if (led6Mode == L6_FADE) {
-    // 1 finger: slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms)
+    // 1 finger (odd): slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms) on Pin 6
     int pwm = 0;
     if (elapsed < 1500UL) {
       pwm = (int)((elapsed * 200UL) / 1500UL);
@@ -193,7 +203,7 @@ void updateLed6() {
     setLed6Pwm(pwm);
   }
   else if (led6Mode == L6_BLINK10) {
-    // 4 fingers: formatted double-pulse blinks (blink-blink ... pause) for 10s
+    // 4 fingers (even): formatted double-pulse blinks on Pin 5 & Pin 6 for 10s
     unsigned long slot = elapsed % 1000UL;
     bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
     setLed6Pwm(on ? 185 : 0);
@@ -233,22 +243,24 @@ void processCommand(char* cmd) {
     Serial.println(F("ACK:LIGHT=OFF"));
   }
   else if (strcmp(cmd, "LED6:FADE") == 0) {
-    startLed6Mode(L6_FADE, 3400UL, F("ACK:LED6=FADE"));
+    startLed6Mode(L6_FADE, 3400UL, false, F("ACK:LED6=FADE,PINS=6"));
   }
   else if (strcmp(cmd, "LED6:BLINK6") == 0) {
-    startLed6Mode(L6_BLINK6, 6000UL, F("ACK:LED6=BLINK6"));
+    startLed6Mode(L6_BLINK6, 6000UL, true, F("ACK:LED6=BLINK6,PINS=5+6"));
   }
   else if (strcmp(cmd, "LED6:ON1") == 0) {
-    startLed6Mode(L6_SOLID, 1000UL, F("ACK:LED6=ON1"));
+    startLed6Mode(L6_SOLID, 1000UL, false, F("ACK:LED6=ON1,PINS=6"));
   }
   else if (strcmp(cmd, "LED6:BLINK10") == 0) {
-    startLed6Mode(L6_BLINK10, 10000UL, F("ACK:LED6=BLINK10"));
+    startLed6Mode(L6_BLINK10, 10000UL, true, F("ACK:LED6=BLINK10,PINS=5+6"));
   }
   else if (strcmp(cmd, "LED6:ON5") == 0 || strcmp(cmd, "LED6_ON") == 0) {
-    startLed6Mode(L6_SOLID, 5000UL, F("ACK:LED6=ON5"));
+    startLed6Mode(L6_SOLID, 5000UL, false, F("ACK:LED6=ON5,PINS=6"));
   }
   else if (strcmp(cmd, "LED6_OFF") == 0 || strcmp(cmd, "LED6:OFF") == 0) {
     led6Mode = L6_OFF;
+    ledDual = false;
+    analogWrite(PIN_LED5_3V, 0);
     if (!alarmState) setLed6Pwm(0);
     Serial.println(F("ACK:LED6=OFF"));
   }
@@ -283,15 +295,19 @@ void processCommand(char* cmd) {
     Serial.print(F(",ALARM="));
     Serial.print(alarmState ? 1 : 0);
     Serial.print(F(",LED6_MODE="));
-    Serial.println((int)led6Mode);
+    Serial.print((int)led6Mode);
+    Serial.print(F(",DUAL="));
+    Serial.println(ledDual ? 1 : 0);
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
     alarmState = false;
     led6Mode = L6_OFF;
+    ledDual = false;
     digitalWrite(PIN_LED, LOW);
     digitalWrite(PIN_RELAY, HIGH);
     digitalWrite(PIN_ALARM, LOW);
+    analogWrite(PIN_LED5_3V, 0);
     setLed6Pwm(0);
     targetAngle = 90;
     currentAngle = 90;
@@ -307,10 +323,12 @@ void setup() {
   pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_ALARM, OUTPUT);
   pinMode(PIN_FIRE_3V, OUTPUT);
+  pinMode(PIN_LED5_3V, OUTPUT);
 
   digitalWrite(PIN_LED, LOW);
   digitalWrite(PIN_RELAY, HIGH); // Relay: HIGH is DE-ENERGIZED (OFF)
   digitalWrite(PIN_ALARM, LOW);
+  analogWrite(PIN_LED5_3V, 0);
   setLed6Pwm(0);
 
   panServo.write(90);
@@ -1702,13 +1720,13 @@ HTML_DASHBOARD = """<!DOCTYPE html>
           const gestBadge = document.getElementById('badgeGestureLed');
           if (gestBadge) {
             if (d.gesture_led_on) {
-              gestBadge.innerText = 'PIN 6 LED [' + (d.gesture_pattern || d.gesture_name) + '] ' + (d.gesture_led_remaining || 0).toFixed(1) + 's';
+              gestBadge.innerText = 'LED [' + (d.gesture_pattern || d.gesture_name) + '] ' + (d.gesture_led_remaining || 0).toFixed(1) + 's';
               gestBadge.className = 'badge ok';
             } else if (d.finger_count > 0) {
               gestBadge.innerText = 'FINGERS: ' + d.finger_count + ' (' + d.gesture_name + ')';
               gestBadge.className = 'badge cyan';
             } else {
-              gestBadge.innerText = 'PIN 6 LED: READY (1-5 FINGERS)';
+              gestBadge.innerText = 'PIN 5+6 LED: READY (ODD=1 LED, EVEN=BOTH)';
               gestBadge.className = 'badge';
             }
           }
