@@ -88,22 +88,22 @@ void updateLed6() {
   }
 
   if (led6Mode == L6_SOLID) {
-    setLed6Pwm(180);
+    setLed6Pwm(200);
   }
   else if (led6Mode == L6_BLINK6) {
     // 2 fingers (even): continuous steady blink on Pin 5 & Pin 6 for 6s
-    setLed6Pwm((elapsed % 400UL) < 200UL ? 185 : 0);
+    setLed6Pwm((elapsed % 400UL) < 200UL ? 205 : 0);
   }
   else if (led6Mode == L6_FADE) {
     // 1 finger (odd): slowly brighten (0..1500ms), hold (1500..1800ms), slowly off (1800..3300ms) on Pin 6
     int pwm = 0;
     if (elapsed < 1500UL) {
-      pwm = (int)((elapsed * 200UL) / 1500UL);
+      pwm = (int)((elapsed * 225UL) / 1500UL);
     } else if (elapsed < 1800UL) {
-      pwm = 200;
+      pwm = 225;
     } else {
       unsigned long fadeOut = elapsed - 1800UL;
-      pwm = (fadeOut < 1500UL) ? (int)(200UL - (fadeOut * 200UL) / 1500UL) : 0;
+      pwm = (fadeOut < 1500UL) ? (int)(225UL - (fadeOut * 225UL) / 1500UL) : 0;
     }
     setLed6Pwm(pwm);
   }
@@ -111,7 +111,7 @@ void updateLed6() {
     // 4 fingers (even): formatted double-pulse blinks on Pin 5 & Pin 6 for 10s
     unsigned long slot = elapsed % 1000UL;
     bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
-    setLed6Pwm(on ? 185 : 0);
+    setLed6Pwm(on ? 205 : 0);
   }
 }
 
