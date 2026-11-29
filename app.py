@@ -133,6 +133,7 @@ const unsigned long TAP_MAX_MS     = 800;
 const unsigned long LOCK_WINDOW_MS = 1200;
 const unsigned long RESET_HOLD_MS  = 1500;
 const unsigned long TAP_FLASH_MS   = 50;
+const unsigned long PATTERN_MAX_MS = 6000; // Hard 6s max LED runtime per pattern
 
 // Hardware State Variables
 bool autoMode     = true;
@@ -268,18 +269,20 @@ void updateLedPattern(unsigned long now) {
   }
 
   unsigned long elapsed = now - patternStartTime;
+  unsigned long maxDur = (activeSource == SRC_CAMERA && cameraDurationMs > 0 && cameraDurationMs < PATTERN_MAX_MS)
+                           ? cameraDurationMs
+                           : PATTERN_MAX_MS;
+  if (elapsed >= maxDur) {
+    activeNumber = 0;
+    activeSource = SRC_NONE;
+    cameraDurationMs = 0;
+    writePatternLeds(0, 0);
+    Serial.println("ACK:LED_DONE");
+    return;
+  }
 
-  // Camera gesture patterns have fixed auto-off durations; Touch loops continuously
+  // Camera gesture patterns have dedicated timings (<= 6s max)
   if (activeSource == SRC_CAMERA) {
-    if (cameraDurationMs > 0 && elapsed >= cameraDurationMs) {
-      activeNumber = 0;
-      activeSource = SRC_NONE;
-      cameraDurationMs = 0;
-      writePatternLeds(0, 0);
-      Serial.println("ACK:LED_DONE");
-      return;
-    }
-
     switch (activeNumber) {
       case 1: {
         // Camera 1 finger (Odd -> LED1 Pin 5): slowly brighten then slowly off (~3.4s)
@@ -440,9 +443,9 @@ void processCommand(char* cmd) {
     if (n == 1)      cameraDurationMs = 3400UL;
     else if (n == 2) cameraDurationMs = 6000UL;
     else if (n == 3) cameraDurationMs = 1000UL;
-    else if (n == 4) cameraDurationMs = 10000UL;
+    else if (n == 4) cameraDurationMs = 6000UL;
     else if (n == 5) cameraDurationMs = 5000UL;
-    else             cameraDurationMs = 0; // loop custom numbers N>=6
+    else             cameraDurationMs = PATTERN_MAX_MS;
     Serial.print("ACK:CAM_NUM=");
     Serial.print(n);
     Serial.print(",PARITY=");
@@ -817,13 +820,12 @@ def serial_reader_loop():
                                 state["gesture_led_remaining"] = 0.0
                                 state["gesture_pattern"] = "Reset (All LEDs Off)"
                             elif line == "ACK:LED_DONE":
-                                if state.get("input_source") == "CAMERA":
-                                    state["gesture_led_on"] = False
-                                    state["gesture_led_remaining"] = 0.0
-                                    state["active_number"] = 0
-                                    state["active_parity"] = "NONE"
-                                    state["input_source"] = "NONE"
-                                    state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+                                state["gesture_led_on"] = False
+                                state["gesture_led_remaining"] = 0.0
+                                state["active_number"] = 0
+                                state["active_parity"] = "NONE"
+                                state["input_source"] = "NONE"
+                                state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
             except Exception:
                 pass
         time.sleep(0.04)
