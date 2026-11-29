@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CYBER-HUB // Open Localhost Dashboard</title>
+  <style>
+    body {
+      background: #090c10;
+      color: #f0f6fc;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+    .card {
+      background: #121720;
+      border: 1px solid #1f2838;
+      border-radius: 16px;
+      padding: 36px 42px;
+      max-width: 520px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 10px 40px rgba(0, 240, 255, 0.15);
+    }
+    .badge {
+      display: inline-block;
+      background: rgba(0, 240, 255, 0.12);
+      border: 1px solid #00f0ff;
+      color: #00f0ff;
+      font-size: 0.78rem;
+      font-weight: 800;
+      padding: 4px 12px;
+      border-radius: 20px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 16px;
+    }
+    h1 {
+      font-size: 1.6rem;
+      font-weight: 800;
+      margin-bottom: 10px;
+      color: #fff;
+    }
+    h1 span { color: #00f0ff; }
+    p {
+      color: #8b949e;
+      font-size: 0.9rem;
+      line-height: 1.5;
+      margin-bottom: 24px;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      background: linear-gradient(135deg, #00f0ff 0%, #0284c7 100%);
+      color: #000;
+      font-size: 1.05rem;
+      font-weight: 800;
+      padding: 16px 20px;
+      border-radius: 10px;
+      text-decoration: none;
+      box-sizing: border-box;
+      box-shadow: 0 0 20px rgba(0, 240, 255, 0.35);
+      transition: all 0.2s ease;
+      cursor: pointer;
+    }
+    .btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 30px rgba(0, 240, 255, 0.55);
+      color: #000;
+    }
+    .link-box {
+      margin-top: 18px;
+      font-family: 'Consolas', monospace;
+      font-size: 0.85rem;
+      color: #58a6ff;
+      background: #0d121c;
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid #232c3d;
+      word-break: break-all;
+    }
+    .status-pill {
+      margin-top: 16px;
+      font-size: 0.76rem;
+      color: #34d399;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      background: #10b981;
+      border-radius: 50%;
+      display: inline-block;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">&#9889; 100% Offline IoT AI Tracker</div>
+    <h1>CYBER-HUB <span>//</span> HUD</h1>
+    <p>Real-Time Person Tracking, Dwell Monitor, and Autonomous Servo Rotation.</p>
+    
+    <a class="btn" href="http://127.0.0.1:5000" id="launchBtn">&#127916; OPEN LOCALHOST DASHBOARD</a>
+    
+    <div class="link-box">http://127.0.0.1:5000</div>
+    
+    <div class="status-pill">
+      <span class="dot"></span> Uno &amp; USB Camera Auto-Detect Ready
+    </div>
+  </div>
+
+  <script>
+    // Auto-redirect to local dashboard
+    window.location.href = "http://127.0.0.1:5000";
+  </script>
+</body>
+</html>
