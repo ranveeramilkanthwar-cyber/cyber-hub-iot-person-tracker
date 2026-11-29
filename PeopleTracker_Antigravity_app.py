@@ -101,7 +101,28 @@ if "--export-ino" in sys.argv:
 # ---------------------------------------------------------------------------
 DEFAULT_COM_PORT = "COM4"
 DEFAULT_BAUD = 9600
-DEFAULT_CAM_IDX = 0
+
+def find_best_usb_camera():
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        devices = FilterGraph().get_input_devices()
+        EXCLUDED = ["virtual", "smart connect", "moto", "droidcam", "iriun", "obs", "epoccam", "scrcpy", "phone"]
+        USB_KEYS = ["hd camera", "usb", "webcam", "uvc", "external"]
+        for idx, name in enumerate(devices):
+            lname = name.lower()
+            if any(k in lname for k in USB_KEYS) and not any(ex in lname for ex in EXCLUDED) and "integrated" not in lname:
+                return idx, name.strip()
+        for idx, name in enumerate(devices):
+            lname = name.lower()
+            if not any(ex in lname for ex in EXCLUDED) and "integrated" not in lname:
+                return idx, name.strip()
+        if devices:
+            return 0, devices[0].strip()
+    except Exception:
+        pass
+    return 1, "HD camera"
+
+DEFAULT_CAM_IDX, DEFAULT_CAM_NAME = find_best_usb_camera()
 
 def pick_inference_device():
     if torch.cuda.is_available():
