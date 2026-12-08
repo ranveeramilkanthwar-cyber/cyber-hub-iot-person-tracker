@@ -636,9 +636,15 @@ void loop() {
 
 SNAPSHOTS_DIR = os.path.join(os.path.dirname(__file__), "static", "snapshots")
 os.makedirs(SNAPSHOTS_DIR, exist_ok=True)
-os.makedirs(os.path.join(os.path.dirname(__file__), "arduino", "pan_tracker"), exist_ok=True)
-with open(os.path.join(os.path.dirname(__file__), "arduino", "pan_tracker", "pan_tracker.ino"), "w", encoding="utf-8") as f:
-    f.write(ARDUINO_SKETCH)
+_INO_DIR = os.path.join(os.path.dirname(__file__), "arduino", "pan_tracker")
+_INO_PATH = os.path.join(_INO_DIR, "pan_tracker.ino")
+os.makedirs(_INO_DIR, exist_ok=True)
+if os.path.exists(_INO_PATH):
+    with open(_INO_PATH, "r", encoding="utf-8") as f:
+        ARDUINO_SKETCH = f.read()
+else:
+    with open(_INO_PATH, "w", encoding="utf-8") as f:
+        f.write(ARDUINO_SKETCH)
 
 # ---------------------------------------------------------------------------
 # 4. GLOBAL STATE & THREAD SYNCHRONIZATION
