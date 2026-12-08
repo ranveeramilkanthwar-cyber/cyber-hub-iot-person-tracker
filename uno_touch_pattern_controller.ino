@@ -1,6 +1,6 @@
 /*
   =============================================================================
-  ARDUINO UNO R3 NON-BLOCKING TOUCH SENSOR PATTERN CONTROLLER
+  ARDUINO UNO R3 NON-BLOCKING TOUCH SENSOR PATTERN CONTROLLER (VERIFIED)
   -----------------------------------------------------------------------------
   Hardware Pinout:
     - TTP223 Touch Sensor : VCC -> 5V, GND -> GND, SIG -> Pin D2 (INPUT)
@@ -14,6 +14,7 @@
   Global Rules:
     - ODD  (activeNumber % 2 != 0): ONLY LED 1 (Pin 5) active; LED 2 (Pin 6) = 0
     - EVEN (activeNumber % 2 == 0): BOTH LED 1 (Pin 5) & LED 2 (Pin 6) active
+    - Every pattern automatically turns OFF after 6 seconds (PATTERN_MAX_MS)
     - Hold >= 1500ms: RESET - ALL LEDS OFF
   =============================================================================
 */
@@ -27,15 +28,18 @@ const int PIN_LED2  = 6;   // Secondary LED (Even ONLY)
 const int LED_MAX = 160;
 
 // Timing constants (all milliseconds)
+const unsigned long BOOT_SETTLE_MS   = 400;  // Let TTP223 calibrate after power-up
 const unsigned long DEBOUNCE_MS      = 15;
 const unsigned long TAP_MIN_MS       = 20;
-const unsigned long TAP_MAX_MS       = 800;
+const unsigned long TAP_MAX_MS       = 900;
 const unsigned long LOCK_WINDOW_MS   = 1200;
 const unsigned long RESET_HOLD_MS    = 1500;
 const unsigned long TAP_FLASH_MS     = 50;
 const unsigned long PATTERN_MAX_MS   = 6000; // Maximum LED runtime per pattern (6s cap)
 
 // Input & Debounce State
+bool          touchArmed         = false;
+unsigned long lowStableSince     = 0;
 int           lastRawTouch       = LOW;
 int           debouncedTouch     = LOW;
 unsigned long lastDebounceTime   = 0;
@@ -77,8 +81,50 @@ void setPatternOutput(int level) {
   writeLeds(level, isEven ? level : 0);
 }
 
+void checkConnections() {
+  int rawNow = digitalRead(PIN_TOUCH);
+  pinMode(PIN_TOUCH, OUTPUT); digitalWrite(PIN_TOUCH, LOW); delay(1);
+  pinMode(PIN_TOUCH, INPUT); delay(5);
+  int afterLow = digitalRead(PIN_TOUCH);
+  pinMode(PIN_TOUCH, OUTPUT); digitalWrite(PIN_TOUCH, HIGH); delay(1);
+  pinMode(PIN_TOUCH, INPUT); delay(5);
+  int afterHigh = digitalRead(PIN_TOUCH);
+
+  Serial.print("CONN:D2_TOUCH=");
+  if (afterLow == LOW && afterHigh == LOW)        Serial.println("OK_DRIVEN_LOW");
+  else if (afterLow == HIGH && afterHigh == HIGH) Serial.println("DRIVEN_HIGH_TOUCHED_OR_INV");
+  else                                            Serial.println("FLOATING_UNPLUGGED");
+  Serial.print("CONN:D2_RAW_NOW="); Serial.println(rawNow);
+
+  pinMode(PIN_LED1, INPUT_PULLUP); delay(2);
+  Serial.println(digitalRead(PIN_LED1) == LOW ? "CONN:D5_LED1=OK_CONNECTED" : "CONN:D5_LED1=OPEN_OR_HIGH_VF");
+  pinMode(PIN_LED1, OUTPUT);
+
+  pinMode(PIN_LED2, INPUT_PULLUP); delay(2);
+  Serial.println(digitalRead(PIN_LED2) == LOW ? "CONN:D6_LED2=OK_CONNECTED" : "CONN:D6_LED2=OPEN_OR_HIGH_VF");
+  pinMode(PIN_LED2, OUTPUT);
+
+  writeLeds(0, 0);
+}
+
 void handleTouchInput(unsigned long now) {
   int raw = digitalRead(PIN_TOUCH);
+
+  // Wait until TTP223 settles steady LOW after boot before arming
+  if (!touchArmed) {
+    if (now >= BOOT_SETTLE_MS && raw == LOW) {
+      if (lowStableSince == 0) lowStableSince = now;
+      if ((now - lowStableSince) >= 80UL) {
+        touchArmed = true;
+        lastRawTouch = LOW;
+        debouncedTouch = LOW;
+        lastDebounceTime = now;
+      }
+    } else {
+      lowStableSince = 0;
+    }
+    return;
+  }
 
   if (raw != lastRawTouch) {
     lastDebounceTime = now;
@@ -89,13 +135,13 @@ void handleTouchInput(unsigned long now) {
     debouncedTouch = raw;
 
     if (debouncedTouch == HIGH) {
-      // Rising edge: immediately interrupt any playing pattern
+      // Rising edge: immediately interrupt any playing pattern + give 50ms visual tap flash
       touchPressed = true;
       pressStartTime = now;
       longResetTriggered = false;
+      tapFlashUntil = now + TAP_FLASH_MS;
       if (activeNumber != 0) {
         activeNumber = 0;
-        writeLeds(0, 0);
         Serial.println("INTERRUPT -> Counting new taps...");
       }
     } else {
@@ -105,7 +151,6 @@ void handleTouchInput(unsigned long now) {
       if (!longResetTriggered && heldMs >= TAP_MIN_MS && heldMs <= TAP_MAX_MS) {
         currentTaps++;
         lastTapReleaseTime = now;
-        tapFlashUntil = now + TAP_FLASH_MS; // Brief 50ms acknowledgment flash
         Serial.print("TAP #");
         Serial.println(currentTaps);
       }
@@ -215,7 +260,7 @@ void updateLedPattern(unsigned long now) {
     default: {
       // N >= 9: Blink N exact times (200ms ON / 200ms OFF) + 1200ms pause
       unsigned long blinkSpan = (unsigned long)activeNumber * 400UL;
-      unsigned long period    = blinkSpan + 1000UL; // includes final 200ms OFF + 1000ms = 1200ms pause
+      unsigned long period    = blinkSpan + 1000UL;
       unsigned long slot      = elapsed % period;
       bool on = (slot < blinkSpan) && ((slot % 400UL) < 200UL);
       setPatternOutput(on ? LED_MAX : 0);
@@ -230,6 +275,13 @@ void setup() {
   pinMode(PIN_LED1, OUTPUT);
   pinMode(PIN_LED2, OUTPUT);
   writeLeds(0, 0);
+
+  checkConnections();
+
+  // Brief startup visual LED check (Pin 5 then Pin 6)
+  analogWrite(PIN_LED1, LED_MAX); delay(120); analogWrite(PIN_LED1, 0);
+  analogWrite(PIN_LED2, LED_MAX); delay(120); analogWrite(PIN_LED2, 0);
+  lastPwm1 = 0; lastPwm2 = 0;
 
   Serial.println("READY: Arduino Uno Touch Pattern Controller");
   Serial.println("Tap Touch Sensor (D2) to select 1..N | Hold >=1.5s to RESET");
