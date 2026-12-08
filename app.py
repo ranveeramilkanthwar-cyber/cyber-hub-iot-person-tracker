@@ -47,12 +47,8 @@ REQUIRED_PACKAGES = {
 }
 
 def ensure_dependencies():
-    missing = []
-    for mod, pkg in REQUIRED_PACKAGES.items():
-        try:
-            __import__(mod)
-        except ImportError:
-            missing.append(pkg)
+    import importlib.util
+    missing = [pkg for mod, pkg in REQUIRED_PACKAGES.items() if importlib.util.find_spec(mod) is None]
     if missing:
         print(f"[Setup] Installing required packages: {', '.join(missing)} ...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
@@ -1117,6 +1113,66 @@ TRACKABLE_OBJECT_CLASSES = {
     67: "PHONE", 73: "BOOK", 74: "CLOCK", 76: "SCISSORS", 77: "TEDDY BEAR", 79: "TOOTHBRUSH"
 }
 
+class SimplePersonTracker:
+    """Pure-Python IoU + centroid multi-person tracker (immune to _lapjv DLL blocks)."""
+
+    def __init__(self, max_lost: int = 18):
+        self.next_id = 1
+        self.tracks = {}  # tid -> {"box": (x1,y1,x2,y2), "cx": int, "cy": int, "lost": int}
+        self.max_lost = max_lost
+
+    @staticmethod
+    def _iou(a, b) -> float:
+        ax1, ay1, ax2, ay2 = a
+        bx1, by1, bx2, by2 = b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0:
+            return 0.0
+        area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
+        area_b = max(1, (bx2 - bx1) * (by2 - by1))
+        return inter / float(area_a + area_b - inter)
+
+    def update(self, detections):
+        """Matches list of (box, conf) tuples and returns assigned IDs in order."""
+        assigned_ids = [None] * len(detections)
+        used_tids = set()
+
+        for idx, (box, _) in enumerate(detections):
+            cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+            best_tid, best_score = None, 0.0
+            for tid, tr in self.tracks.items():
+                if tid in used_tids:
+                    continue
+                iou = self._iou(box, tr["box"])
+                dist = math.hypot(cx - tr["cx"], cy - tr["cy"])
+                score = iou + (0.25 if dist < 110.0 else 0.0)
+                if score > best_score and (iou >= 0.18 or dist < 110.0):
+                    best_score, best_tid = score, tid
+            if best_tid is not None:
+                used_tids.add(best_tid)
+                assigned_ids[idx] = best_tid
+                self.tracks[best_tid] = {"box": box, "cx": cx, "cy": cy, "lost": 0}
+
+        for idx, (box, _) in enumerate(detections):
+            if assigned_ids[idx] is None:
+                cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+                tid = self.next_id
+                self.next_id += 1
+                assigned_ids[idx] = tid
+                self.tracks[tid] = {"box": box, "cx": cx, "cy": cy, "lost": 0}
+
+        for tid in list(self.tracks.keys()):
+            if tid not in used_tids and tid not in assigned_ids:
+                self.tracks[tid]["lost"] += 1
+                if self.tracks[tid]["lost"] > self.max_lost:
+                    del self.tracks[tid]
+
+        return assigned_ids
+
+
 def ai_tracking_loop():
     global latest_jpeg_bytes
     print("[AI Engine] Loading YOLOv11 Multi-Object & Person Tracker...")
@@ -1126,6 +1182,7 @@ def ai_tracking_loop():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     model_path = os.path.join(base_dir, "yolo11n.pt")
     model = YOLO(model_path)
+    person_tracker = SimplePersonTracker()
 
     # Offline Finger-Count Gesture Detector (OpenCV MediaPipe Palm + 21-Landmark ONNX)
     try:
@@ -1202,56 +1259,60 @@ def ai_tracking_loop():
             state["fps"] = int(0.85 * state["fps"] + 0.15 * (1.0 / dt))
             live_clock_str = datetime.datetime.now().strftime("%H:%M:%S")
 
-            # 1. Run YOLOv11 Tracking (Zero lag, ByteTrack, 384px resolution, Person Class 0 Only)
-            results = model.track(
-                frame,
-                persist=True,
-                tracker="bytetrack.yaml",
-                classes=[0],
-                imgsz=384,
-                conf=0.20,
-                device=INFER_DEVICE,
-                verbose=False,
-            )
-
+            # 1. Run YOLOv11 Person Detection + Pure-Python Tracker (Zero blocked DLLs)
             people = []
             detected_objects = []
+            try:
+                results = model.predict(
+                    frame,
+                    classes=[0],
+                    imgsz=384,
+                    conf=0.20,
+                    device=INFER_DEVICE,
+                    verbose=False,
+                )
 
-            if len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
-                boxes = results[0].boxes.xyxy.cpu().numpy()
-                confs = results[0].boxes.conf.cpu().numpy()
-                clss  = results[0].boxes.cls.int().cpu().numpy()
-                ids   = results[0].boxes.id.int().cpu().tolist() if results[0].boxes.id is not None else [i for i in range(len(boxes))]
+                if len(results) > 0 and results[0].boxes is not None and len(results[0].boxes) > 0:
+                    boxes = results[0].boxes.xyxy.cpu().numpy()
+                    confs = results[0].boxes.conf.cpu().numpy()
+                    clss  = results[0].boxes.cls.int().cpu().numpy()
+                    det_list = []
+                    for box, cnf, cls_id in zip(boxes, confs, clss):
+                        if cls_id == 0:
+                            x1, y1, x2, y2 = map(int, box)
+                            det_list.append(((x1, y1, x2, y2), float(cnf)))
 
-                for box, cnf, cls_id, tid in zip(boxes, confs, clss, ids):
-                    if cls_id != 0:
-                        continue
-                    x1, y1, x2, y2 = map(int, box)
-                    box_w = max(1, x2 - x1)
-                    box_h = max(1, y2 - y1)
-                    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-                    norm_area = (box_w * box_h) / float(w * h)
-
-                    # PERSON (Class 0)
-                    # Head / Face area is top 18-20% of bounding box
-                    face_cx = cx
-                    face_cy = int(y1 + box_h * 0.18)
-                    people.append({
-                        "tid": tid,
-                        "box": (x1, y1, x2, y2),
-                        "cx": cx,
-                        "cy": cy,
-                        "face_cx": face_cx,
-                        "face_cy": face_cy,
-                        "norm_area": norm_area,
-                        "conf": float(cnf)
-                    })
+                    tids = person_tracker.update(det_list)
+                    for (box, cnf), tid in zip(det_list, tids):
+                        x1, y1, x2, y2 = box
+                        box_w = max(1, x2 - x1)
+                        box_h = max(1, y2 - y1)
+                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                        norm_area = (box_w * box_h) / float(w * h)
+                        face_cx = cx
+                        face_cy = int(y1 + box_h * 0.18)
+                        people.append({
+                            "tid": tid,
+                            "box": (x1, y1, x2, y2),
+                            "cx": cx,
+                            "cy": cy,
+                            "face_cx": face_cx,
+                            "face_cy": face_cy,
+                            "norm_area": norm_area,
+                            "conf": cnf
+                        })
+            except Exception as pe:
+                print(f"[Person Detector Warning] {pe}")
 
             # 2. Offline Finger Gesture <-> Touch Sensor Arbitration ("one at a time")
             # Touch interrupts & takes priority while tapping; Camera sends CAM_NUM:<1..5>
             # when Touch is idle. Arduino enforces Odd = LED1 Pin5 ONLY, Even = Pin5 + Pin6.
             if gesture_detector is not None:
-                detected_fingers, detected_label = gesture_detector.detect(frame)
+                try:
+                    detected_fingers, detected_label = gesture_detector.detect(frame)
+                except Exception as ge:
+                    detected_fingers, detected_label = None, "NONE"
+                    print(f"[Gesture Detector Warning] {ge}")
                 if detected_fingers in FingerGestureDetector.GESTURE_MAP:
                     if detected_fingers == candidate_fingers:
                         candidate_streak = min(10, candidate_streak + 1)
