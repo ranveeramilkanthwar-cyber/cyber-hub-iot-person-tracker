@@ -673,7 +673,11 @@ def find_best_usb_camera():
         import pythoncom
         pythoncom.CoInitialize()
     except Exception:
-        pass
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception:
+            pass
 
     try:
         from pygrabber.dshow_graph import FilterGraph
