@@ -183,7 +183,7 @@ def launch_server():
     print(f"[OK] Launched app.py in background (PID {proc.pid})")
 
 
-def wait_for_server(timeout_sec: int = 35) -> bool:
+def wait_for_server(timeout_sec: int = 55) -> bool:
     port_file = os.path.join(BASE_DIR, "active_port.txt")
     port = "5000"
     data = {}
