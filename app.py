@@ -809,6 +809,16 @@ def connect_arduino(port: str, baud: int):
         if arduino is not None:
             try:
                 arduino.close()
+            except (serial.SerialException, OSError) as se:
+                with data_lock:
+                    state["arduino_connected"] = False
+                    state["arduino_status"] = "Disconnected (Reconnecting...)"
+                try:
+                    if arduino is not None:
+                        arduino.close()
+                except Exception:
+                    pass
+                log_serial("ERR", f"Serial read lost ({se})")
             except Exception:
                 pass
             arduino = None
@@ -855,20 +865,34 @@ def serial_reader_loop():
                     if line:
                         log_serial("RX", line)
                         with data_lock:
+                            rx_now = time.time()
                             if line.startswith("TOUCH:INTERRUPT"):
                                 state["touch_busy"] = True
+                                state["touch_busy_since"] = rx_now
                                 state["input_source"] = "TOUCH"
+                                state["camera_lock_until"] = 0.0
+                                state["touch_lock_until"] = 0.0
                                 state["gesture_led_on"] = False
                                 state["gesture_led_remaining"] = 0.0
                                 state["gesture_pattern"] = "Touch Active (Counting Taps...)"
+                            elif line.startswith("BUSY:TOUCH_ACTIVE"):
+                                state["touch_busy"] = True
+                                state["touch_busy_since"] = rx_now
+                                state["input_source"] = "TOUCH"
+                                state["camera_lock_until"] = 0.0
+                                state["gesture_led_on"] = False
+                                state["gesture_led_remaining"] = 0.0
+                                state["gesture_pattern"] = "Touch Active (Camera Yielding)"
                             elif line.startswith("TOUCH:TAP="):
                                 try:
                                     taps = int(line.split("=", 1)[1])
                                 except ValueError:
                                     taps = 0
                                 state["touch_busy"] = True
+                                state["touch_busy_since"] = rx_now
                                 state["touch_taps"] = taps
                                 state["input_source"] = "TOUCH"
+                                state["camera_lock_until"] = 0.0
                                 state["gesture_pattern"] = f"Touch Tap #{taps}..."
                             elif line.startswith("TOUCH:LOCK="):
                                 try:
@@ -883,7 +907,9 @@ def serial_reader_loop():
                                 state["active_number"] = num
                                 state["active_parity"] = par
                                 state["gesture_led_on"] = num > 0
-                                state["gesture_led_remaining"] = 0.0
+                                state["touch_lock_until"] = (rx_now + 6.0) if num > 0 else 0.0
+                                state["gesture_led_remaining"] = 6.0 if num > 0 else 0.0
+                                state["camera_lock_until"] = 0.0
                                 pins = "Pin 5+6" if (num % 2 == 0) else "Pin 5 Only"
                                 state["gesture_pattern"] = f"Touch #{num} ({par} -> {pins})"
                             elif line == "RESET - ALL LEDS OFF":
@@ -894,14 +920,28 @@ def serial_reader_loop():
                                 state["active_parity"] = "NONE"
                                 state["gesture_led_on"] = False
                                 state["gesture_led_remaining"] = 0.0
+                                state["touch_lock_until"] = 0.0
+                                state["camera_lock_until"] = 0.0
                                 state["gesture_pattern"] = "Reset (All LEDs Off)"
-                            elif line == "ACK:LED_DONE":
+                            elif line == "ACK:LED_DONE" or line == "ACK:LED_OFF":
                                 state["gesture_led_on"] = False
                                 state["gesture_led_remaining"] = 0.0
                                 state["active_number"] = 0
                                 state["active_parity"] = "NONE"
                                 state["input_source"] = "NONE"
+                                state["touch_lock_until"] = 0.0
+                                state["camera_lock_until"] = 0.0
                                 state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+            except (serial.SerialException, OSError) as se:
+                with data_lock:
+                    state["arduino_connected"] = False
+                    state["arduino_status"] = "Disconnected (Reconnecting...)"
+                try:
+                    if arduino is not None:
+                        arduino.close()
+                except Exception:
+                    pass
+                log_serial("ERR", f"Serial read lost ({se})")
             except Exception:
                 pass
         time.sleep(0.04)
@@ -953,6 +993,8 @@ latest_raw_frame = None
 latest_jpeg_bytes = None
 camera_switching = False
 auto_detect_requested = False
+manual_camera_override = False
+usb_retry_cooldown_until = 0.0
 raw_frame_id = 0
 new_frame_event = threading.Event()
 
@@ -995,7 +1037,7 @@ def open_camera(idx: int):
     return None
 
 def camera_reader_loop():
-    global latest_raw_frame, camera_switching, auto_detect_requested, raw_frame_id
+    global latest_raw_frame, camera_switching, auto_detect_requested, raw_frame_id, usb_retry_cooldown_until
     current_idx, current_name = find_best_usb_camera()
     state["camera_idx"] = current_idx
     state["camera_name"] = current_name
@@ -1011,16 +1053,17 @@ def camera_reader_loop():
             # --- HARDWARE HOT-PLUG WATCHDOG (Checks every 1.0s) ---
             if now - last_watchdog_time >= 1.0:
                 last_watchdog_time = now
-                best_idx, best_name = find_best_usb_camera()
-                is_usb = any(k in best_name.lower() for k in ["hd camera", "usb", "webcam", "uvc", "external"])
-                
-                # If physical USB camera is detected and we are NOT on it:
-                if is_usb and (current_idx != best_idx or state["camera_idx"] != best_idx):
-                    print(f"[Watchdog] Physical USB Camera ('{best_name}') confirmed at Index {best_idx}! Auto-locking onto USB camera...")
-                    state["camera_idx"] = best_idx
-                    state["camera_name"] = best_name
-                    auto_detect_requested = True
-                    camera_switching = True
+                if not manual_camera_override and now >= usb_retry_cooldown_until:
+                    best_idx, best_name = find_best_usb_camera()
+                    is_usb = any(k in best_name.lower() for k in ["hd camera", "usb", "webcam", "uvc", "external"])
+                    
+                    # If physical USB camera is detected and we are NOT on it:
+                    if is_usb and (current_idx != best_idx or state["camera_idx"] != best_idx):
+                        print(f"[Watchdog] Physical USB Camera ('{best_name}') confirmed at Index {best_idx}! Auto-locking onto USB camera...")
+                        state["camera_idx"] = best_idx
+                        state["camera_name"] = best_name
+                        auto_detect_requested = True
+                        camera_switching = True
 
             # --- SAFE THREAD-OWNED CAMERA SWITCHING ---
             if auto_detect_requested or camera_switching or (state["camera_idx"] != current_idx):
@@ -1055,6 +1098,7 @@ def camera_reader_loop():
                 consecutive_errors += 1
                 if consecutive_errors >= 3 and current_idx != 0:
                     print(f"[Watchdog] Index {current_idx} ('{current_name}') could not be opened. Falling back to Integrated Camera (Index 0)...")
+                    usb_retry_cooldown_until = now + 8.0
                     current_idx = 0
                     current_name = "Integrated Camera"
                     state["camera_idx"] = 0
@@ -1329,25 +1373,58 @@ def ai_tracking_loop():
             if detected_fingers is not None:
                 last_hand_seen_time = now
 
+            # Touch status housekeeping + failsafe expiry so dropped serial packets never deadlock gestures
+            with data_lock:
+                touch_busy_flag = bool(state.get("touch_busy"))
+                if touch_busy_flag and (now - state.get("touch_busy_since", now) > 12.0):
+                    state["touch_busy"] = False
+                    state["touch_taps"] = 0
+                    state["input_source"] = "NONE"
+                    state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+                    touch_busy_flag = False
+
+                cur_src = state.get("input_source", "NONE")
+                if cur_src == "TOUCH" and not touch_busy_flag:
+                    t_until = state.get("touch_lock_until", 0.0)
+                    if t_until > 0.0 and now < t_until:
+                        state["gesture_led_remaining"] = round(max(0.0, t_until - now), 1)
+                    elif t_until > 0.0 and now >= (t_until + 1.0):
+                        # Failsafe cleanup if ACK:LED_DONE was missed
+                        state["input_source"] = "NONE"
+                        state["active_number"] = 0
+                        state["active_parity"] = "NONE"
+                        state["gesture_led_on"] = False
+                        state["gesture_led_remaining"] = 0.0
+                        state["touch_lock_until"] = 0.0
+                        state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+                        cur_src = "NONE"
+
             # Yield immediately if Touch Sensor owns or interrupted the LEDs
-            if state.get("touch_busy") or state.get("input_source") == "TOUCH":
+            if touch_busy_flag or cur_src == "TOUCH":
                 if gesture_led_active:
                     gesture_led_active = False
                     active_gesture_fingers = None
                     gesture_cooldown_until = now + 0.5
             else:
-                if gesture_led_active and (now >= gesture_led_off_time):
+                if gesture_led_active and (now >= gesture_led_off_time or cur_src != "CAMERA"):
                     gesture_led_active = False
                     active_gesture_fingers = None
                     gesture_cooldown_until = now + 0.5
                     candidate_fingers = None
                     candidate_streak = 0
-                    state["gesture_led_on"] = False
-                    state["gesture_led_remaining"] = 0.0
-                    state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+                    with data_lock:
+                        if state.get("input_source") != "TOUCH":
+                            state["gesture_led_on"] = False
+                            state["gesture_led_remaining"] = 0.0
+                            if cur_src == "CAMERA":
+                                state["input_source"] = "NONE"
+                                state["active_number"] = 0
+                                state["active_parity"] = "NONE"
+                            state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
 
             should_trigger = (
-                (not state.get("touch_busy"))
+                (not touch_busy_flag)
+                and (cur_src != "TOUCH")
                 and candidate_fingers in FingerGestureDetector.GESTURE_MAP
                 and (
                     (not gesture_led_active and now >= gesture_cooldown_until and candidate_streak >= 2)
@@ -1360,19 +1437,24 @@ def ai_tracking_loop():
                 gesture_led_active = True
                 active_gesture_fingers = candidate_fingers
                 gesture_led_off_time = now + dur_s
-                state["input_source"] = "CAMERA"
-                state["active_number"] = int(candidate_fingers)
-                state["active_parity"] = "EVEN" if (candidate_fingers % 2 == 0) else "ODD"
-                state["gesture_led_on"] = True
-                state["gesture_led_remaining"] = dur_s
-                state["gesture_pattern"] = desc
+                with data_lock:
+                    state["input_source"] = "CAMERA"
+                    state["active_number"] = int(candidate_fingers)
+                    state["active_parity"] = "EVEN" if (candidate_fingers % 2 == 0) else "ODD"
+                    state["gesture_led_on"] = True
+                    state["gesture_led_remaining"] = dur_s
+                    state["camera_lock_until"] = gesture_led_off_time
+                    state["gesture_pattern"] = desc
                 send_arduino(arduino_cmd)
             elif gesture_led_active:
-                state["gesture_led_on"] = True
-                state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
-            elif state.get("input_source") != "TOUCH":
-                state["gesture_led_on"] = False
-                state["gesture_led_remaining"] = 0.0
+                with data_lock:
+                    if state.get("input_source") == "CAMERA":
+                        state["gesture_led_on"] = True
+                        state["gesture_led_remaining"] = round(max(0.0, gesture_led_off_time - now), 1)
+            elif cur_src != "TOUCH":
+                with data_lock:
+                    state["gesture_led_on"] = False
+                    state["gesture_led_remaining"] = 0.0
 
             detected_objects = []
 
@@ -2299,7 +2381,7 @@ def api_status():
 
 @app.route("/api/control", methods=["POST"])
 def api_control():
-    global camera_switching
+    global camera_switching, auto_detect_requested, manual_camera_override, usb_retry_cooldown_until
     data = request.get_json(force=True)
     
     if "reconnect" in data:
@@ -2336,8 +2418,9 @@ def api_control():
             send_arduino("LIGHT_OFF")
         
     if data.get("auto_detect_camera") or data.get("force_usb_camera"):
-        global auto_detect_requested, camera_switching
         usb_idx, usb_name = find_best_usb_camera()
+        manual_camera_override = False
+        usb_retry_cooldown_until = 0.0
         state["camera_idx"] = usb_idx
         state["camera_name"] = usb_name
         auto_detect_requested = True
@@ -2346,6 +2429,7 @@ def api_control():
 
     if "camera_idx" in data and int(data["camera_idx"]) != state["camera_idx"]:
         new_idx = int(data["camera_idx"])
+        manual_camera_override = (new_idx == 0)
         state["camera_idx"] = new_idx
         state["camera_name"] = "Integrated Laptop Webcam" if new_idx == 0 else f"Camera Index {new_idx}"
         camera_switching = True
