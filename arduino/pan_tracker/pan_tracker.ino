@@ -70,9 +70,10 @@ unsigned long cameraDurationMs = 0; // 0 = continuous loop (Touch), >0 = timed (
 int           lastPwm1         = -1;
 int           lastPwm2         = -1;
 
-// Zero-allocation serial buffer
+// Zero-allocation serial buffer + offline idle RX noise timeout
 char rxBuffer[36];
 byte rxIndex = 0;
+unsigned long lastRxCharTime = 0;
 
 void writePatternLeds(int pwm1, int pwm2) {
   pwm1 = constrain(pwm1, 0, LED_MAX);
@@ -133,9 +134,9 @@ void handleTouchInput(unsigned long now) {
       pressStartTime = now;
       longResetTriggered = false;
       tapFlashUntil = now + TAP_FLASH_MS;
-      if (activeNumber != 0 || activeSource == SRC_CAMERA) {
+      activeSource = SRC_TOUCH;
+      if (activeNumber != 0) {
         activeNumber = 0;
-        activeSource = SRC_TOUCH;
         cameraDurationMs = 0;
         Serial.println("TOUCH:INTERRUPT");
       }
@@ -230,7 +231,7 @@ void updateLedPattern(unsigned long now) {
         setOddEvenOutput(LED_MAX);
         return;
       case 4: {
-        // Camera 4 fingers (Even -> Pin 5 + Pin 6): formatted double-pulse blinks 10s
+        // Camera 4 fingers (Even -> Pin 5 + Pin 6): formatted double-pulse blinks 6s
         unsigned long slot = elapsed % 1000UL;
         bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
         setOddEvenOutput(on ? LED_MAX : 0);
@@ -440,6 +441,11 @@ void processCommand(char* cmd) {
     pinMode(PIN_LED2, OUTPUT);
 
     Serial.print(",D9_SERVO="); Serial.println(panServo.attached() ? "ATTACHED_90" : "DETACHED");
+    // Re-sync touch baseline after temporarily driving D2 during CHECK
+    delay(2);
+    lastRawTouch = digitalRead(PIN_TOUCH);
+    debouncedTouch = lastRawTouch;
+    lastDebounceTime = millis();
     lastPwm1 = -1; lastPwm2 = -1;
     writePatternLeds(0, 0);
   }
@@ -520,8 +526,13 @@ void loop() {
   unsigned long now = millis();
 
   // 1. Non-blocking serial parser (Camera gestures & Cyber-Hub control)
+  // Stale partial bytes (e.g. electrical noise when running offline without laptop) auto-clear after 500ms
+  if (rxIndex > 0 && (now - lastRxCharTime >= 500UL)) {
+    rxIndex = 0;
+  }
   while (Serial.available() > 0) {
     char c = Serial.read();
+    lastRxCharTime = now;
     if (c == '\n' || c == '\r') {
       if (rxIndex > 0) {
         rxBuffer[rxIndex] = '\0';
