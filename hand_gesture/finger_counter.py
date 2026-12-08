@@ -1,6 +1,7 @@
 import math
 import os
 import sys
+import cv2
 import numpy as np
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -96,21 +97,62 @@ class FingerGestureDetector:
             confThreshold=pose_conf,
         )
 
-    def detect(self, frame_bgr):
+    @staticmethod
+    def _shift_palms(palms, offset_x: int, offset_y: int):
+        """Translates palm bbox and 7 keypoints from crop coords into full-frame coords."""
+        mapped = np.array(palms, dtype=np.float32, copy=True)
+        mapped[:, 0] += offset_x
+        mapped[:, 1] += offset_y
+        mapped[:, 2] += offset_x
+        mapped[:, 3] += offset_y
+        for k in range(4, 18, 2):
+            mapped[:, k] += offset_x
+            mapped[:, k + 1] += offset_y
+        return mapped
+
+    def detect(self, frame_bgr, rois=None):
         """
         Detects clearest hand in frame and returns (finger_count, label)
         where finger_count is in 0..5, or (None, 'NONE') if no hand seen.
-        Includes automatic border-padding fallback for close-up hands near lens/edges.
+        Tries full frame first, then person/center zoom ROIs for room distance,
+        then border-padded frame for close-up hands near lens/edges.
         """
+        h, w = frame_bgr.shape[:2]
         img_for_infer = frame_bgr
         palms = self.palm_detector.infer(frame_bgr)
+
+        # Pass 2: Zoomed person/center ROI for seated/standing desk distance (0.8m-2.5m)
+        if (palms is None or len(palms) == 0) and min(h, w) >= 240:
+            search_rois = []
+            if rois:
+                for (rx1, ry1, rx2, ry2) in rois[:2]:
+                    rw = rx2 - rx1
+                    rh = ry2 - ry1
+                    cx = (rx1 + rx2) * 0.5
+                    cy = ry1 + rh * 0.45
+                    side = max(180.0, min(float(max(h, w)), max(rw, rh * 0.75) * 1.15))
+                    sx1 = max(0, int(cx - side * 0.5))
+                    sy1 = max(0, int(cy - side * 0.5))
+                    sx2 = min(w, int(sx1 + side))
+                    sy2 = min(h, int(sy1 + side))
+                    if (sx2 - sx1) >= 120 and (sy2 - sy1) >= 120:
+                        search_rois.append((sx1, sy1, sx2, sy2))
+            else:
+                # Center 60% crop gives BlazePalm ~1.7x zoom on seated subjects
+                search_rois.append((int(w * 0.18), int(h * 0.10), int(w * 0.82), int(h * 0.90)))
+
+            for sx1, sy1, sx2, sy2 in search_rois:
+                sub_palms = self.palm_detector.infer(frame_bgr[sy1:sy2, sx1:sx2])
+                if sub_palms is not None and len(sub_palms) > 0:
+                    palms = self._shift_palms(sub_palms, sx1, sy1)
+                    img_for_infer = frame_bgr
+                    break
+
+        # Pass 3: Border-padded frame for ultra-close-up hands clipping edges
         if palms is None or len(palms) == 0:
-            # Close-up hands often fill frame with wrist at edge; border padding helps BlazePalm lock on
-            h, w = frame_bgr.shape[:2]
             pad_y, pad_x = max(40, h // 4), max(40, w // 4)
-            import cv2 as _cv
-            img_for_infer = _cv.copyMakeBorder(
-                frame_bgr, pad_y, pad_y, pad_x, pad_x, _cv.BORDER_CONSTANT, value=(0, 0, 0)
+            img_for_infer = cv2.copyMakeBorder(
+                frame_bgr, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(0, 0, 0)
             )
             palms = self.palm_detector.infer(img_for_infer)
             if palms is None or len(palms) == 0:
