@@ -1353,7 +1353,8 @@ def ai_tracking_loop():
             # when Touch is idle. Arduino enforces Odd = LED1 Pin5 ONLY, Even = Pin5 + Pin6.
             if gesture_detector is not None:
                 try:
-                    detected_fingers, detected_label = gesture_detector.detect(frame)
+                    person_rois = [p["box"] for p in people]
+                    detected_fingers, detected_label = gesture_detector.detect(frame, rois=person_rois)
                 except Exception as ge:
                     detected_fingers, detected_label = None, "NONE"
                     print(f"[Gesture Detector Warning] {ge}")
@@ -1364,8 +1365,9 @@ def ai_tracking_loop():
                         candidate_fingers = detected_fingers
                         candidate_streak = 1
                 else:
-                    candidate_fingers = None
-                    candidate_streak = 0
+                    candidate_streak = max(0, candidate_streak - 1)
+                    if candidate_streak == 0:
+                        candidate_fingers = None
 
             state["hand_detected"] = detected_fingers is not None
             state["finger_count"] = int(detected_fingers or 0)
@@ -1398,6 +1400,14 @@ def ai_tracking_loop():
                         state["touch_lock_until"] = 0.0
                         state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
                         cur_src = "NONE"
+
+            # Sync external Camera test triggers (/api/control test_cam_num) with local tracker timer
+            if not gesture_led_active and cur_src == "CAMERA":
+                ext_until = state.get("camera_lock_until", 0.0)
+                if ext_until > now:
+                    gesture_led_active = True
+                    gesture_led_off_time = ext_until
+                    active_gesture_fingers = state.get("active_number")
 
             # Yield immediately if Touch Sensor owns or interrupted the LEDs
             if touch_busy_flag or cur_src == "TOUCH":
@@ -1691,11 +1701,13 @@ def ai_tracking_loop():
             elif mode == "ROOM_LOCK":
                 smooth_pan_float = 90.0
                 target_angle = 90
+                state["is_searching"] = False
                 target_lbl = "Whole-Room Lock (90deg)"
                 tracker_state = "LOCKED_STILL"
             elif mode == "MANUAL":
                 smooth_pan_float = float(state["manual_angle"])
                 target_angle = state["manual_angle"]
+                state["is_searching"] = False
                 target_lbl = f"Manual ({state['manual_angle']}deg)"
                 tracker_state = "LOCKED_STILL"
 
@@ -2110,6 +2122,37 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- Touch D2 & Camera Finger Gesture Odd/Even LED Panel -->
+      <div class="panel">
+        <div class="panel-hdr">
+          <div class="panel-title"><span>&#128161;</span> Odd/Even LEDs (D5 / D6), Touch (D2) &amp; Gestures</div>
+          <span class="badge" id="ledParityBadge">IDLE</span>
+        </div>
+        <div style="display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap;">
+          <span class="badge" id="led1PinBadge">D5 LED 1 (All #): OFF</span>
+          <span class="badge" id="led2PinBadge">D6 LED 2 (Even Only): OFF</span>
+          <span style="font-size:0.76rem; color:var(--text-muted);" id="ledPatternDetail">Ready (Touch D2 standalone or show 1-5 fingers)</span>
+        </div>
+        <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:5px;">Test Touch Patterns (1..6 Taps, max 6s &mdash; Touch D2 also works offline without laptop):</div>
+        <div class="btn-group" style="margin-bottom:8px;">
+          <button onclick="sendCtrl({test_touch_num: 1})">T1 (Odd)</button>
+          <button onclick="sendCtrl({test_touch_num: 2})">T2 (Even)</button>
+          <button onclick="sendCtrl({test_touch_num: 3})">T3 Blink</button>
+          <button onclick="sendCtrl({test_touch_num: 4})">T4 Heart</button>
+          <button onclick="sendCtrl({test_touch_num: 5})">T5 Strobe</button>
+          <button onclick="sendCtrl({test_touch_num: 6})">T6 Fade</button>
+        </div>
+        <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:5px;">Test Camera Finger Gestures (1..5 Fingers):</div>
+        <div class="btn-group">
+          <button onclick="sendCtrl({test_cam_num: 1})">1F Fade (D5)</button>
+          <button onclick="sendCtrl({test_cam_num: 2})">2F Blink (5+6)</button>
+          <button onclick="sendCtrl({test_cam_num: 3})">3F On 1s (D5)</button>
+          <button onclick="sendCtrl({test_cam_num: 4})">4F Pulse (5+6)</button>
+          <button onclick="sendCtrl({test_cam_num: 5})">5F Palm (D5)</button>
+          <button onclick="sendCtrl({led_pattern_off: true})" style="border-color:var(--red); color:#f87171;">LEDs OFF</button>
+        </div>
+      </div>
+
       <!-- Serial Terminal Console -->
       <div class="panel">
         <div class="panel-hdr">
@@ -2231,7 +2274,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
               gestBadge.innerText = d.gesture_pattern || ('TOUCH TAP #' + (d.touch_taps || 0));
               gestBadge.className = 'badge amber';
             } else if (d.gesture_led_on) {
-              const remStr = d.gesture_led_remaining > 0 ? (' ' + d.gesture_led_remaining.toFixed(1) + 's') : ' [LOOP]';
+              const remStr = d.gesture_led_remaining > 0 ? (' ' + d.gesture_led_remaining.toFixed(1) + 's') : '';
               gestBadge.innerText = (d.input_source === 'TOUCH' ? 'TOUCH: ' : 'CAM: ') + (d.gesture_pattern || d.gesture_name) + remStr;
               gestBadge.className = 'badge ok';
             } else if (d.finger_count > 0) {
@@ -2241,6 +2284,31 @@ HTML_DASHBOARD = """<!DOCTYPE html>
               gestBadge.innerText = 'TOUCH D2 / CAM: READY (ODD=Pin5, EVEN=5+6)';
               gestBadge.className = 'badge';
             }
+          }
+
+          const l1B = document.getElementById('led1PinBadge');
+          const l2B = document.getElementById('led2PinBadge');
+          const lpB = document.getElementById('ledParityBadge');
+          const lDet = document.getElementById('ledPatternDetail');
+          if (l1B && l2B && lpB && lDet) {
+            const ledOn = Boolean(d.gesture_led_on) && (d.active_number > 0);
+            const isEven = (d.active_parity === 'EVEN');
+            l1B.innerText = 'D5 LED 1 (All #): ' + (ledOn ? 'ACTIVE' : 'OFF');
+            l1B.className = 'badge ' + (ledOn ? 'ok' : '');
+            l2B.innerText = 'D6 LED 2 (Even Only): ' + ((ledOn && isEven) ? 'ACTIVE' : 'OFF');
+            l2B.className = 'badge ' + ((ledOn && isEven) ? 'ok' : '');
+            if (d.touch_busy) {
+              lpB.innerText = 'TAPPING (' + (d.touch_taps || 0) + ')';
+              lpB.className = 'badge amber';
+            } else if (ledOn) {
+              lpB.innerText = d.input_source + ' #' + d.active_number + ' (' + d.active_parity + ')';
+              lpB.className = 'badge ' + (isEven ? 'cyan' : 'ok');
+            } else {
+              lpB.innerText = 'IDLE';
+              lpB.className = 'badge';
+            }
+            const remTxt = (d.gesture_led_remaining > 0) ? (' [' + d.gesture_led_remaining.toFixed(1) + 's left]') : '';
+            lDet.innerText = (d.gesture_pattern || 'Ready (Touch D2 or 1-5 Fingers)') + remTxt;
           }
 
           const trackBadge = document.getElementById('badgeTrackState');
@@ -2426,6 +2494,39 @@ def api_control():
         auto_detect_requested = True
         camera_switching = True
         return jsonify({"success": True, "camera_idx": usb_idx, "camera_name": usb_name})
+
+    if data.get("led_pattern_off"):
+        with data_lock:
+            state["touch_busy"] = False
+            state["gesture_led_on"] = False
+            state["gesture_led_remaining"] = 0.0
+            state["active_number"] = 0
+            state["active_parity"] = "NONE"
+            state["input_source"] = "NONE"
+            state["touch_lock_until"] = 0.0
+            state["camera_lock_until"] = 0.0
+            state["gesture_pattern"] = "Ready (Touch D2 or 1-5 Fingers)"
+        send_arduino("LED_OFF")
+
+    if "test_touch_num" in data:
+        tn = max(1, min(20, int(data["test_touch_num"])))
+        send_arduino(f"TOUCH_NUM:{tn}")
+
+    if "test_cam_num" in data:
+        from hand_gesture.finger_counter import FingerGestureDetector
+        cn = max(1, min(5, int(data["test_cam_num"])))
+        _, cam_cmd, dur_s, desc = FingerGestureDetector.GESTURE_MAP[cn]
+        with data_lock:
+            now_t = time.time()
+            state["touch_busy"] = False
+            state["input_source"] = "CAMERA"
+            state["active_number"] = cn
+            state["active_parity"] = "EVEN" if (cn % 2 == 0) else "ODD"
+            state["gesture_led_on"] = True
+            state["gesture_led_remaining"] = dur_s
+            state["camera_lock_until"] = now_t + dur_s
+            state["gesture_pattern"] = desc
+        send_arduino(cam_cmd)
 
     if "camera_idx" in data and int(data["camera_idx"]) != state["camera_idx"]:
         new_idx = int(data["camera_idx"])
