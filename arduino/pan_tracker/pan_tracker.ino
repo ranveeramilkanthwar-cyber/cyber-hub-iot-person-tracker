@@ -230,7 +230,7 @@ void updateLedPattern(unsigned long now) {
         setOddEvenOutput(LED_MAX);
         return;
       case 4: {
-        // Camera 4 fingers (Even -> Pin 5 + Pin 6): formatted double-pulse blinks 10s
+        // Camera 4 fingers (Even -> Pin 5 + Pin 6): formatted double-pulse blinks 6s
         unsigned long slot = elapsed % 1000UL;
         bool on = (slot < 140UL) || (slot >= 280UL && slot < 420UL);
         setOddEvenOutput(on ? LED_MAX : 0);
@@ -440,6 +440,11 @@ void processCommand(char* cmd) {
     pinMode(PIN_LED2, OUTPUT);
 
     Serial.print(",D9_SERVO="); Serial.println(panServo.attached() ? "ATTACHED_90" : "DETACHED");
+    // Re-sync touch baseline after temporarily driving D2 during CHECK
+    delay(2);
+    lastRawTouch = digitalRead(PIN_TOUCH);
+    debouncedTouch = lastRawTouch;
+    lastDebounceTime = millis();
     lastPwm1 = -1; lastPwm2 = -1;
     writePatternLeds(0, 0);
   }
