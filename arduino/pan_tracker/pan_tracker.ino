@@ -133,7 +133,7 @@ void handleTouchInput(unsigned long now) {
       pressStartTime = now;
       longResetTriggered = false;
       tapFlashUntil = now + TAP_FLASH_MS;
-      if (activeNumber != 0 || activeSource != SRC_NONE) {
+      if (activeNumber != 0 || activeSource == SRC_CAMERA) {
         activeNumber = 0;
         activeSource = SRC_TOUCH;
         cameraDurationMs = 0;
