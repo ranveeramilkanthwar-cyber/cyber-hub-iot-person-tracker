@@ -127,9 +127,10 @@ const int PIN_LED      = 13; // Occupancy LED
 const int LED_MAX = 160;
 
 // Touch timing constants (non-blocking millis)
+const unsigned long BOOT_SETTLE_MS = 400; // Wait for TTP223 & Servo power-on stabilization
 const unsigned long DEBOUNCE_MS    = 15;
 const unsigned long TAP_MIN_MS     = 20;
-const unsigned long TAP_MAX_MS     = 800;
+const unsigned long TAP_MAX_MS     = 900;
 const unsigned long LOCK_WINDOW_MS = 1200;
 const unsigned long RESET_HOLD_MS  = 1500;
 const unsigned long TAP_FLASH_MS   = 50;
@@ -143,6 +144,8 @@ bool lightState   = false;
 bool alarmState   = false;
 
 // Touch Sensor Debounce & Counter State
+bool          touchArmed         = false;
+unsigned long lowStableSince     = 0;
 int           lastRawTouch       = LOW;
 int           debouncedTouch     = LOW;
 unsigned long lastDebounceTime   = 0;
@@ -195,6 +198,22 @@ void setOddEvenOutput(int level) {
 void handleTouchInput(unsigned long now) {
   int raw = digitalRead(PIN_TOUCH);
 
+  // Guard against boot calibration / power-on spikes until D2 sits steadily LOW
+  if (!touchArmed) {
+    if (now >= BOOT_SETTLE_MS && raw == LOW) {
+      if (lowStableSince == 0) lowStableSince = now;
+      if ((now - lowStableSince) >= 80UL) {
+        touchArmed = true;
+        lastRawTouch = LOW;
+        debouncedTouch = LOW;
+        lastDebounceTime = now;
+      }
+    } else {
+      lowStableSince = 0;
+    }
+    return;
+  }
+
   if (raw != lastRawTouch) {
     lastDebounceTime = now;
     lastRawTouch = raw;
@@ -204,25 +223,24 @@ void handleTouchInput(unsigned long now) {
     debouncedTouch = raw;
 
     if (debouncedTouch == HIGH) {
-      // Rising edge: immediately interrupt active pattern & claim touch control
+      // Rising edge: immediately interrupt active pattern, flash LED1 50ms, claim touch
       touchPressed = true;
       pressStartTime = now;
       longResetTriggered = false;
+      tapFlashUntil = now + TAP_FLASH_MS;
       if (activeNumber != 0 || activeSource != SRC_NONE) {
         activeNumber = 0;
         activeSource = SRC_TOUCH;
         cameraDurationMs = 0;
-        writePatternLeds(0, 0);
         Serial.println("TOUCH:INTERRUPT");
       }
     } else {
-      // Falling edge: validate tap pulse between 40ms and 800ms
+      // Falling edge: validate tap pulse between 20ms and 900ms
       touchPressed = false;
       unsigned long heldMs = now - pressStartTime;
       if (!longResetTriggered && heldMs >= TAP_MIN_MS && heldMs <= TAP_MAX_MS) {
         currentTaps++;
         lastTapReleaseTime = now;
-        tapFlashUntil = now + TAP_FLASH_MS; // 50ms acknowledgment flash
         Serial.print("TOUCH:TAP=");
         Serial.println(currentTaps);
       }
@@ -493,6 +511,43 @@ void processCommand(char* cmd) {
   else if (strcmp(cmd, "PING") == 0) {
     Serial.println("PONG");
   }
+  else if (strcmp(cmd, "CHECK") == 0) {
+    int rawNow = digitalRead(PIN_TOUCH);
+    pinMode(PIN_TOUCH, OUTPUT); digitalWrite(PIN_TOUCH, LOW); delay(1);
+    pinMode(PIN_TOUCH, INPUT); delay(5);
+    int afterLow = digitalRead(PIN_TOUCH);
+    pinMode(PIN_TOUCH, OUTPUT); digitalWrite(PIN_TOUCH, HIGH); delay(1);
+    pinMode(PIN_TOUCH, INPUT); delay(5);
+    int afterHigh = digitalRead(PIN_TOUCH);
+
+    Serial.print("CONN:D2_TOUCH=");
+    if (afterLow == LOW && afterHigh == LOW)        Serial.print("OK_DRIVEN_LOW");
+    else if (afterLow == HIGH && afterHigh == HIGH) Serial.print("DRIVEN_HIGH_TOUCHED_OR_INV");
+    else                                            Serial.print("FLOATING_UNPLUGGED");
+    Serial.print("(NOW="); Serial.print(rawNow); Serial.print(")");
+
+    pinMode(PIN_LED1, INPUT_PULLUP); delay(2);
+    Serial.print(",D5_LED1="); Serial.print(digitalRead(PIN_LED1) == LOW ? "OK" : "OPEN");
+    pinMode(PIN_LED1, OUTPUT);
+
+    pinMode(PIN_LED2, INPUT_PULLUP); delay(2);
+    Serial.print(",D6_LED2="); Serial.print(digitalRead(PIN_LED2) == LOW ? "OK" : "OPEN");
+    pinMode(PIN_LED2, OUTPUT);
+
+    Serial.print(",D9_SERVO="); Serial.println(panServo.attached() ? "ATTACHED_90" : "DETACHED");
+    lastPwm1 = -1; lastPwm2 = -1;
+    writePatternLeds(0, 0);
+  }
+  else if (strcmp(cmd, "SELFTEST") == 0) {
+    activeNumber = 0; activeSource = SRC_NONE;
+    analogWrite(PIN_LED1, LED_MAX); delay(180); analogWrite(PIN_LED1, 0);
+    analogWrite(PIN_LED2, LED_MAX); delay(180); analogWrite(PIN_LED2, 0);
+    analogWrite(PIN_LED1, LED_MAX); analogWrite(PIN_LED2, LED_MAX); delay(220);
+    analogWrite(PIN_LED1, 0); analogWrite(PIN_LED2, 0);
+    digitalWrite(PIN_LED, HIGH); delay(120); digitalWrite(PIN_LED, LOW);
+    lastPwm1 = -1; lastPwm2 = -1;
+    Serial.println("ACK:SELFTEST=OK");
+  }
   else if (strcmp(cmd, "STATUS") == 0) {
     Serial.print("STATUS:MODE=");
     Serial.print(autoMode ? "AUTO" : "MANUAL");
@@ -505,7 +560,9 @@ void processCommand(char* cmd) {
     Serial.print(",NUM=");
     Serial.print(activeNumber);
     Serial.print(",PARITY=");
-    Serial.println(activeNumber <= 0 ? "OFF" : ((activeNumber % 2 == 0) ? "EVEN" : "ODD"));
+    Serial.print(activeNumber <= 0 ? "OFF" : ((activeNumber % 2 == 0) ? "EVEN" : "ODD"));
+    Serial.print(",D2=");
+    Serial.println(digitalRead(PIN_TOUCH));
   }
   else if (strcmp(cmd, "RESET") == 0) {
     lightState = false;
@@ -545,6 +602,11 @@ void setup() {
   panServo.attach(PIN_SERVO, 544, 2400);
   currentAngle = 90;
   targetAngle = 90;
+
+  // Brief power-on visual LED verification (Pin 5 then Pin 6) before arming touch
+  analogWrite(PIN_LED1, LED_MAX); delay(100); analogWrite(PIN_LED1, 0);
+  analogWrite(PIN_LED2, LED_MAX); delay(100); analogWrite(PIN_LED2, 0);
+  lastPwm1 = 0; lastPwm2 = 0;
 
   Serial.println("SYSTEM_READY:ARDUINO_UNO_HUB");
 }
